@@ -49,7 +49,7 @@ let toastId = 1;
 export const useUI = create<UI>((set, get) => ({
   game: null, user: null, cloudReady: false, rev: 0, paused: true, speed: 1, sel: null, panel: null, overlay: 'none', toasts: [], hasSave: !!loadGame(), focusReq: null,
   flat: (() => { try { return localStorage.getItem('ground-up-dfw.flat') === '1' || location.hash === '#flat'; } catch { return false; } })(),
-  gfx: (() => { const d: Gfx = { cycle: true, weather: true, quality: 'auto' }; try { return { ...d, ...JSON.parse(localStorage.getItem('ground-up-dfw.gfx') || '{}') }; } catch { return d; } })(),
+  gfx: (() => { const d: Gfx = { cycle: true, weather: true, quality: 'auto', fps: false }; try { const g = { ...d, ...JSON.parse(localStorage.getItem('ground-up-dfw.gfx') || '{}') } as Gfx; if (new URLSearchParams(location.search).get('fps') === '1') g.fps = true; return g; } catch { return d; } })(),
   setGfx: (g) => { const gfx = { ...get().gfx, ...g }; try { localStorage.setItem('ground-up-dfw.gfx', JSON.stringify(gfx)); } catch { /* not saved */ } set({ gfx }); },
   setFlat: (v) => { try { localStorage.setItem('ground-up-dfw.flat', v ? '1' : '0'); } catch { /* not saved */ } set({ flat: v }); },
   focusOn: (x, y, z = 0.8) => set({ focusReq: { x, y, z, n: (get().focusReq?.n ?? 0) + 1 }, panel: null }),

@@ -19,10 +19,12 @@ const LEGEND: Record<Overlay, [string, string][]> = {
 export function MapView({ dim }: { dim?: boolean }) {
   const ref = useRef<HTMLCanvasElement>(null), map = useRef<IsoMap | Map3D | null>(null), fromMap = useRef(false);
   const flat = useUI((s) => s.flat);
-  const [is3d, setIs3d] = useState(false), [sky, setSky] = useState('');
+  const [is3d, setIs3d] = useState(false), [sky, setSky] = useState(''), [perf, setPerf] = useState<ReturnType<Map3D['perf']> | null>(null);
   const gfx = useUI((s) => s.gfx);
   useEffect(() => { if (map.current instanceof Map3D) map.current.setGfx(gfx); }, [gfx, is3d]);
   useEffect(() => { if (!is3d) return; const id = setInterval(() => { if (map.current instanceof Map3D) setSky(map.current.status()); }, 1000); return () => clearInterval(id); }, [is3d]);
+  // frame-rate meter: Menu > Picture > Show frame rate, or add ?fps=1 to the address
+  useEffect(() => { if (!is3d || !gfx.fps) { setPerf(null); return; } const id = setInterval(() => { if (map.current instanceof Map3D) setPerf(map.current.perf()); }, 500); return () => clearInterval(id); }, [is3d, gfx.fps]);
   const rev = useUI((s) => s.rev), sel = useUI((s) => s.sel), overlay = useUI((s) => s.overlay), set = useUI((s) => s.set);
   const game = useUI((s) => s.game), focusReq = useUI((s) => s.focusReq);
   useEffect(() => { if (focusReq) map.current?.centerTile(focusReq.x, focusReq.y, focusReq.z); }, [focusReq]);
@@ -66,6 +68,13 @@ export function MapView({ dim }: { dim?: boolean }) {
   return (
     <>
       <canvas key={flat ? "2d" : "3d"} ref={ref} className="absolute inset-0 h-full w-full touch-none" style={{ filter: dim ? 'blur(3px) saturate(.9)' : undefined }} aria-label="Isometric map of the Dallas-Fort Worth area" />
+      {perf && (
+        <div data-testid="fps" className={`num pointer-events-none absolute bottom-[128px] z-40 rounded-lg ${sel ? 'right-[420px] max-[900px]:hidden' : 'right-3'} bg-[rgba(24,28,32,.82)] px-2.5 py-1.5 text-[12px] leading-tight text-white shadow-md`} title="Frames per second, draw calls and picture quality in use">
+          <span className={`text-[15px] font-semibold ${perf.fps >= 55 ? 'text-[#9be28a]' : perf.fps >= 30 ? 'text-[#f2d16b]' : 'text-[#ff9b8a]'}`}>{Math.round(perf.fps)}</span> fps
+          <span className="mx-1.5 opacity-40">|</span>{perf.calls} draws<span className="mx-1.5 opacity-40">|</span>{perf.tris >= 1e6 ? `${(perf.tris / 1e6).toFixed(1)}M` : `${Math.round(perf.tris / 1000)}k`} tris
+          <span className="mx-1.5 opacity-40">|</span>{{ high: 'High', medium: 'Medium', low: 'Low' }[perf.level]}{gfx.quality === 'auto' ? ' (auto)' : ''}
+        </div>
+      )}
       {!dim && (
         <div className="glass absolute bottom-[124px] left-[92px] z-10 flex flex-wrap items-center gap-1 px-2 py-1.5">
           <span className="eyebrow px-1.5">Overlay</span>

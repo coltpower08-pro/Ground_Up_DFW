@@ -16,8 +16,9 @@ Built with TypeScript, React, three.js and Vite. Hosted on Firebase (Hosting, Au
 | `src/firebase-config.ts` | Your Firebase web app settings. While it is `null` the game runs on each device only. |
 | `firestore.rules` | Who may read and write high scores and saves. |
 | `firestore.indexes.json` | Database indexes the high score boards need. |
-| `.github/workflows/deploy.yml` | The automatic deploy. Needs the `FIREBASE_SERVICE_ACCOUNT` secret. |
-| `tests/` | Engine tests (`npm test`). |
+| `.github/workflows/deploy.yml` | The automatic deploy. Keyless: GitHub signs in to Google through Workload Identity Federation, so there is no secret or key file to manage. |
+| `tests/` | Engine tests (`npm test`). `tests/fixtures/` holds an old save that must keep loading. |
+| `tests/qa/` | Browser checks run by hand against the live site or a local build (`node tests/qa/live-smoke.mjs`). Not part of `npm test`. |
 
 ## How the world is built
 
@@ -52,4 +53,4 @@ npm run build    # production build into dist/
 
 ## Costs
 
-The Firebase free (Spark) plan covers family and small-group play: 10 GB of hosting storage, about 360 MB of downloads a day (a first visit downloads about 0.7 MB, later visits use the cache), and 50,000 database reads and 20,000 writes a day. GitHub Actions is free for this amount of use.
+The Firebase free (Spark) plan covers family and small-group play: 10 GB of hosting storage, about 360 MB of downloads a day (a first visit downloads about 1.0 MB, measured on a cold cache with `tests/qa/live-smoke.mjs`; later visits use the cache), and 50,000 database reads and 20,000 writes a day. GitHub Actions is free for this amount of use.

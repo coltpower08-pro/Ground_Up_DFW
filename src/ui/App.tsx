@@ -167,6 +167,7 @@ function TopBar() {
                 <button type="button" className="flex justify-between rounded-md px-3 py-2 text-left hover:bg-black/7" onClick={() => setGfx({ cycle: !gfx.cycle })}><span>Day and night</span><span className="text-ink2">{gfx.cycle ? 'On' : 'Off'}</span></button>
                 <button type="button" className="flex justify-between rounded-md px-3 py-2 text-left hover:bg-black/7" onClick={() => setGfx({ weather: !gfx.weather })}><span>Weather</span><span className="text-ink2">{gfx.weather ? 'On' : 'Off'}</span></button>
                 <button type="button" className="flex justify-between rounded-md px-3 py-2 text-left hover:bg-black/7" onClick={() => setGfx({ quality: ({ auto: 'high', high: 'medium', medium: 'low', low: 'auto' } as const)[gfx.quality] })}><span>Quality</span><span className="text-ink2">{{ auto: 'Auto', high: 'High', medium: 'Medium', low: 'Low' }[gfx.quality]}</span></button>
+                <button type="button" className="flex justify-between rounded-md px-3 py-2 text-left hover:bg-black/7" onClick={() => setGfx({ fps: !gfx.fps })}><span>Show frame rate</span><span className="text-ink2">{gfx.fps ? 'On' : 'Off'}</span></button>
                 <div className="my-1 border-t border-line" />
               </>
             )}

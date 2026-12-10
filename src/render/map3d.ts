@@ -16,7 +16,7 @@ import { AIRPORTS, CITIES, FLOOD, GROUND, H, INTERMODALS, LAKES, RAILS, RIVERS, 
 import { GLOW, GLOW_RED, applyNight, buildSite, canvasTex, mat, siteKey, siteTex, type SiteModel } from './sites3d';
 
 export type Quality = 'auto' | 'high' | 'medium' | 'low';
-export interface Gfx { cycle: boolean; weather: boolean; quality: Quality }
+export interface Gfx { cycle: boolean; weather: boolean; quality: Quality; fps?: boolean }
 export type OverlayMode = 'none' | 'zoning' | 'flood' | 'utilities' | 'land';
 interface View { game: Game | null; selParcel: string | null; overlay: OverlayMode; visible: Set<string>; pulse: string | null }
 const ZONE_COL: Record<string, string> = { I: '#5f7fa8', C: '#d2694c', AG: '#7fa35f', ETJ: '#c2a04a' };
@@ -171,12 +171,14 @@ export class Map3D {
   private pulseRing: THREE.Group | null = null;
   private last = 0;
   private started = false;
+  private fpsNow = 0; private callsNow = 0; private trisNow = 0; private fpsN = 0; private fpsT = 0;
   onSelect: (parcelId: string | null) => void = () => {};
 
   constructor(private canvas: HTMLCanvasElement) {
     this.renderer = new THREE.WebGLRenderer({ canvas, antialias: true, powerPreference: 'high-performance' });
     this.renderer.shadowMap.enabled = true; this.renderer.shadowMap.type = THREE.PCFShadowMap;
     this.renderer.toneMapping = THREE.ACESFilmicToneMapping; this.renderer.toneMappingExposure = 0.95;
+    this.renderer.info.autoReset = false; // counted per frame across every pass, for the frame-rate meter
     this.labels = document.createElement('canvas');
     this.labels.style.cssText = 'position:absolute;inset:0;width:100%;height:100%;pointer-events:none';
     canvas.parentElement!.insertBefore(this.labels, canvas.nextSibling);
@@ -224,6 +226,8 @@ export class Map3D {
   skipTime(hours: number) { this.atmos.skip(hours); }
   debugSky(o: { hour?: number; weather?: Weather }) { this.atmos.set(o); }
   quality() { return this.level; }
+  /** Frame rate (averaged over the last half second), draw calls and triangles in the last frame, and the quality tier in use. */
+  perf() { return { fps: this.fpsNow, calls: this.callsNow, tris: this.trisNow, level: this.level, dist: this.cam.dist }; }
   setView(v: Partial<View>) {
     const first = !this.view.game && !!v.game;
     Object.assign(this.view, v);
@@ -765,11 +769,14 @@ export class Map3D {
       this.truckBody.instanceMatrix.needsUpdate = this.truckCab.instanceMatrix.needsUpdate = true;
     }
     this.moveLife(dt, t, show);
+    this.renderer.info.reset();
     if (this.composer && lv !== 'low') {
       this.ao!.enabled = lv === 'high' && c.dist < 26;
       this.bloom!.threshold = 1.75 - at.night * 0.55; this.bloom!.strength = 0.3 + at.night * 0.25;
       this.composer.render();
     } else this.renderer.render(this.scene, this.camera);
+    this.callsNow = this.renderer.info.render.calls; this.trisNow = this.renderer.info.render.triangles;
+    this.fpsN++; if (now - this.fpsT >= 500) { this.fpsNow = (this.fpsN * 1000) / (now - this.fpsT); this.fpsN = 0; this.fpsT = now; }
     this.drawLabels(w, h, dpr, t);
   };
 
