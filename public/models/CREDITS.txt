@@ -1,2 +1,15 @@
-The 3D models in this folder are from Kenney (www.kenney.nl): City Kit (Suburban), City Kit (Industrial), Car Kit and Nature Kit.
+The 3D models in this folder are from Kenney (www.kenney.nl):
+
+  sub/   City Kit (Suburban)        houses
+  ind/   City Kit (Industrial)      warehouses
+  com/   City Kit (Commercial) 2.1  shops, mid-rise buildings and skyscrapers
+  road/  City Kit (Roads) 2.2       streetlight and traffic signal
+  car/   Car Kit                    cars and trucks
+  nat/   Nature Kit                 trees
+
 License: Creative Commons Zero (CC0), http://creativecommons.org/publicdomain/zero/1.0/
+
+Only the models the game places are kept here. They have been changed from the originals: geometry is
+meshopt-compressed, and each model's texture has been removed in favour of one small shared palette image per
+folder (Textures/colormap.png, resized to 256 x 256). scripts/compress-models.mjs does this and can be run again
+after adding a model.

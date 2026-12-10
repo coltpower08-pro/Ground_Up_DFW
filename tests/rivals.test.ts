@@ -1,7 +1,7 @@
 // Build 9 phase 3: rival firms, the league table, and scoring against the competition.
 import { describe, expect, it } from 'vitest';
 import { askPrice, getParcel } from '../src/engine/proforma';
-import { CONTESTED_POINTS, LEAGUE_SIZE, RIVAL_FIRMS, circling, competingFor, league, rankBonusPct, rankOf, sellingNow } from '../src/engine/rivals';
+import { CONTESTED_POINTS, LEAGUE_SIZE, RIVAL_FIRMS, buildMonths, circling, competingFor, league, rankBonusPct, rankOf, rivalSite, sellingNow } from '../src/engine/rivals';
 import { scoreGame } from '../src/engine/score';
 import * as S from '../src/engine/sim';
 import type { Game } from '../src/engine/types';
@@ -26,6 +26,25 @@ describe('rival firms', () => {
     expect(getParcel(g, 'bluemound').status).toBe('available'); expect(getParcel(g, 'northlake10').status).toBe('available');
     expect(g.parcels.filter((p) => p.status === 'available' && !p.existing).length).toBeGreaterThanOrEqual(60);
     expect(g.news.some((n) => /bought .* for /.test(n.text))).toBe(true);
+  });
+  it('remember what they built on each site, so the map can show the right project at the right stage', () => {
+    const g = years(S.newGame(21), 12), theirs = g.parcels.filter((p) => p.status === 'rival');
+    for (const p of theirs) {
+      const r = g.rivals!.find((x) => x.id === p.rivalId)!, d = r.active.find((x) => x.parcelId === p.id), site = rivalSite(g, p)!;
+      expect(p.rivalType, p.name).toBeTruthy(); expect(r.focus).toContain(p.rivalType); expect(p.rivalDay).toBeLessThanOrEqual(g.day);
+      expect(site.type).toBe(p.rivalType); expect(site.firm).toBe(r.name);
+      if (d) expect(d.type).toBe(p.rivalType);
+      if (d?.stage === 'build') { expect(site.prog).toBeGreaterThan(0); expect(site.prog).toBeLessThan(1); expect(site.leased).toBe(0); expect(site.prog).toBeCloseTo(Math.min(0.97, Math.max(0.02, (g.day - p.rivalDay!) / (buildMonths(p.rivalType!) * 30))), 6); }
+      else { expect(site.prog).toBe(1); expect(site.leased).toBe(d?.stage === 'lease' ? 0.35 : 1); } // leasing up, then full once sold on
+    }
+    expect(new Set(theirs.map((p) => p.rivalType)).size).toBeGreaterThan(1);
+    expect(theirs.some((p) => rivalSite(g, p)!.prog === 1)).toBe(true);
+    expect(rivalSite(g, getParcel(g, 'bluemound'))).toBeNull();
+    // a save from before sites remembered: the type comes back from the rival's own project, or failing that from what the site suits
+    const old = JSON.parse(JSON.stringify(g)) as Game; for (const p of old.parcels) { delete p.rivalType; delete p.rivalDay; }
+    S.migrate(old);
+    for (const p of old.parcels.filter((x) => x.status === 'rival')) { const was = theirs.find((x) => x.id === p.id)!, d = old.rivals!.find((x) => x.id === p.rivalId)!.active.find((x) => x.parcelId === p.id); expect(p.rivalType).toBeTruthy(); if (d) expect(p.rivalType).toBe(was.rivalType); else expect(p.fit).toContain(p.rivalType); const site = rivalSite(old, p)!; expect(site.prog).toBeGreaterThan(0); expect(site.prog).toBeLessThanOrEqual(1); }
+    expect(JSON.stringify(old)).not.toMatch(/Infinity|NaN/);
   });
   it('grow at different speeds, can lose money, and keep a history', () => {
     const g0 = S.newGame(5, 'T', 'pro'); g0.cash = 1e9; // enough cash that the idle player never goes bust

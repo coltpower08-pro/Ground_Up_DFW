@@ -51,6 +51,12 @@ npm run build    # production build into dist/
 
 `SINGLE=1 npx vite build` makes a one-file version (`dist-single/index.html`) without Firebase, used for the shareable preview.
 
+### Models
+
+Close-up detail uses Kenney's CC0 kits (`public/models/`, credits in `CREDITS.txt`): about 45 models in roughly 1.1 MB. They are meshopt-compressed with their textures stripped; each kit folder shares one 256 x 256 palette image. To add a model, unpack the kit somewhere outside the repo and run `node scripts/compress-models.mjs --add <kit's GLB folder> <sub|ind|com|road|car|nat> <model names...>`, then list it in `FILES` in `src/render/kit.ts`. Running the script with no arguments recompresses everything in place and is safe to repeat. `tests/models.test.ts` fails if a model is missing, uncompressed, or the folder grows past its budget.
+
+The far view never uses these models. A ring around the camera target hands the built-in shapes over to kit models with a dithered blend (`src/render/fade.ts`), so nothing pops as you pan or zoom. Street furniture and corner retail are laid out from the road network in `src/render/streets.ts`, which also owns the traffic-signal cycle.
+
 ## Costs
 
 The Firebase free (Spark) plan covers family and small-group play: 10 GB of hosting storage, about 360 MB of downloads a day (a first visit downloads about 1.0 MB, measured on a cold cache with `tests/qa/live-smoke.mjs`; later visits use the cache), and 50,000 database reads and 20,000 writes a day. GitHub Actions is free for this amount of use.

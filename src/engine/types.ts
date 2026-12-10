@@ -42,6 +42,8 @@ export interface Parcel {
   status: 'available' | 'contract' | 'owned' | 'sold' | 'rival';
   /** Which rival bought it. */
   rivalId?: string;
+  /** What that rival built there, and the day it closed, so the map can show the right project going up. */
+  rivalType?: DealType; rivalDay?: number;
   counterPrice?: number; // seller's last counter, if any
 }
 

@@ -9,4 +9,6 @@ export default defineConfig({
   build: { outDir: process.env.SINGLE ? 'dist-single' : 'dist', chunkSizeWarningLimit: 1600 },
   // the single-file preview never loads Firebase
   define: { __LOCAL_ONLY__: JSON.stringify(!!process.env.SINGLE) },
+  // the model test reads the .glb files in public/models to check they are compressed; the app itself fetches them at run time
+  assetsInclude: ['**/*.glb'],
 });

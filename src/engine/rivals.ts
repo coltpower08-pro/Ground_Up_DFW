@@ -33,7 +33,7 @@ const month = (g: Game) => Math.floor(g.day / 30);
 export function freshRivals(): Rival[] {
   return RIVAL_FIRMS.map((f) => ({ ...f, worth: f.start, done: 0, won: 0, active: [], eye: null, hist: [f.start], best: '' }));
 }
-const buildMonths = (t: DealType) => (t === 'ios' ? 4 : t === 'spec' ? SPEC.months : PRODUCTS[t].months);
+export const buildMonths = (t: DealType) => (t === 'ios' ? 4 : t === 'spec' ? SPEC.months : PRODUCTS[t].months);
 /** How many projects a firm can carry at once. */
 const capacity = (r: Rival) => (r.worth < 1.2e6 ? 1 : r.worth < 6e6 ? 2 : r.worth < 25e6 ? 3 : 4);
 /** A level for today's pricing of a type: rents up or cap rates down both make finished buildings worth more. */
@@ -74,7 +74,7 @@ export function stepRivals(g: Game, hooks: RivalHooks, quiet = false) {
       r.eye = null;
       const uw = p && p.status === 'available' ? hooks.underwrite(g, p, t) : null;
       if (p && uw && r.active.length < capacity(r)) {
-        p.status = 'rival'; p.rivalId = r.id;
+        p.status = 'rival'; p.rivalId = r.id; p.rivalType = t; p.rivalDay = g.day;
         r.active.push({ name: p.name.replace(/ \(.*\)/, ''), type: t, district: p.district, parcelId: p.id, cost: uw.cost, value: uw.value, level: priceLevel(g, t), stage: 'build', left: buildMonths(t) });
         const lost = !!p.counterPrice;
         if (lost) { g.contested = g.contested ?? { won: 0, lost: 0 }; g.contested.lost++; }
@@ -157,3 +157,11 @@ export const rankOf = (g: Game, yourWorth: number) => league(g, yourWorth).findI
 /** Share of the base score added for league position: 20% for first, sliding to nothing in the bottom half. */
 export const rankBonusPct = (rank: number, size = LEAGUE_SIZE) => { const half = Math.ceil(size / 2); return rank >= half ? 0 : Math.round((0.2 * (half - rank)) / (half - 1) * 1000) / 1000; };
 export const CONTESTED_POINTS = 150;
+
+/** A rival's project on a real site, for the map: what it is, how far along the build is (0 to 1), and how leased it looks. */
+export function rivalSite(g: Game, p: Parcel): { type: DealType; prog: number; leased: number; firm: string } | null {
+  if (p.status !== 'rival') return null;
+  const r = (g.rivals ?? []).find((x) => x.id === p.rivalId), d = r?.active.find((x) => x.parcelId === p.id), type = p.rivalType ?? d?.type ?? p.fit?.[0] ?? 'spec', firm = r?.name ?? '';
+  if (d?.stage === 'build') { const days = buildMonths(type) * 30, since = p.rivalDay !== undefined ? g.day - p.rivalDay : days - d.left * 30; return { type, prog: Math.max(0.02, Math.min(0.97, since / days)), leased: 0, firm }; }
+  return { type, prog: 1, leased: d?.stage === 'lease' ? 0.35 : 1, firm };
+}

@@ -9,7 +9,10 @@ export interface PartOpts { /** when it disappears again (forms, braces, machine
 interface Part { a: number; b: number; out: number; from: number; kind: Kind; x: number; y: number; z: number; w: number; h: number; d: number; r: number; dir: number; color: string }
 interface MeshPart { mesh: THREE.Mesh; a: number; b: number; out: number; kind: 'show' | 'rise' | 'wipeX' | 'wipeZ'; dir: number; x: number; y: number; z: number; sx: number; sy: number; sz: number; maps: { t: THREE.Texture; rx: number; ry: number }[] }
 interface Rig { g: THREE.Object3D; a: number; out: number; fn?: (time: number, p: number, g: THREE.Object3D) => void }
-type Bucket = 'box' | 'ball' | 'glow';
+type Bucket = 'box' | 'ball' | 'glow' | 'sbox' | 'sglow';
+const BUCKETS: Bucket[] = ['box', 'ball', 'glow', 'sbox', 'sglow'];
+/** A building that a kit model can stand in for up close: what kind, where its footprint is (site coordinates), how tall, and which way it faces. */
+export interface Slot { kind: 'ware' | 'shop' | 'mid' | 'tower'; x: number; z: number; w: number; h: number; d: number; r: number }
 
 const ALWAYS = -1, NEVER = 9, DROP = 0.14;
 const ease = (k: number) => k * k * (3 - 2 * k);
@@ -18,7 +21,13 @@ const o3 = new THREE.Object3D(), col = new THREE.Color(), ZERO = new THREE.Matri
 
 export class Stage {
   p = -1;
-  private parts: Record<Bucket, Part[]> = { box: [], ball: [], glow: [] };
+  private parts: Record<Bucket, Part[]> = { box: [], ball: [], glow: [], sbox: [], sglow: [] };
+  /** Set while the parts being registered belong to a building that kit models can replace. Only matters when swapping is on. */
+  zone = false;
+  /** Keep the replaceable building in draw calls of its own, so the map can fade it out where kit models take over. */
+  swapping = false;
+  readonly slots: Slot[] = [];
+  readonly swapMeshes: THREE.Mesh[] = [];
   private ims: Partial<Record<Bucket, THREE.InstancedMesh>> = {};
   private meshes: MeshPart[] = [];
   private rigs: Rig[] = [];
@@ -28,6 +37,7 @@ export class Stage {
   private add(bucket: Bucket, x: number, y: number, z: number, w: number, h: number, d: number, color: string, a: number, b: number, kind: Kind, o: PartOpts) {
     const out = o.out ?? NEVER;
     if (!this.live) { if (out <= 1) return; a = b = ALWAYS; } // a finished site has no temporary works and nothing left to animate
+    if (this.swapping && this.zone) bucket = bucket === 'box' ? 'sbox' : bucket === 'glow' ? 'sglow' : bucket;
     this.parts[bucket].push({ a, b: Math.max(a, b), out, from: o.from ?? a, kind, x, y, z, w, h, d, r: o.r ?? 0, dir: o.dir ?? 1, color });
   }
   /** A box standing on (x, y, z), w wide, h tall, d deep. */
@@ -41,7 +51,7 @@ export class Stage {
   /** A textured mesh already placed at full size: shown from a, or grown between a and b. maps are the textures whose repeat should follow a wipe or rise. */
   mesh(mesh: THREE.Mesh, a = ALWAYS, b = a, kind: MeshPart['kind'] = 'show', o: { out?: number; dir?: number; maps?: THREE.Texture[] } = {}) {
     const out = o.out ?? NEVER;
-    if (!this.live) { if (out <= 1) { mesh.removeFromParent(); return; } return; }
+    if (!this.live) { if (out <= 1) mesh.removeFromParent(); else if (this.swapping && this.zone) this.swapMeshes.push(mesh); return; }
     this.meshes.push({ mesh, a, b: Math.max(a, b), out, kind, dir: o.dir ?? 1, x: mesh.position.x, y: mesh.position.y, z: mesh.position.z, sx: mesh.scale.x, sy: mesh.scale.y, sz: mesh.scale.z, maps: (o.maps ?? []).map((t) => ({ t, rx: t.repeat.x, ry: t.repeat.y })) });
   }
   /** A group that is on site from a until out, optionally moved every frame. */
@@ -51,24 +61,27 @@ export class Stage {
   }
 
   /** Create the draw calls. Call once, after every part is registered. */
-  attach(parent: THREE.Object3D, mats: Record<Bucket, THREE.Material>, geoms: Record<Bucket, THREE.BufferGeometry>) {
-    for (const k of ['box', 'ball', 'glow'] as Bucket[]) {
+  attach(parent: THREE.Object3D, mats: Partial<Record<Bucket, THREE.Material>> & Record<'box' | 'ball' | 'glow', THREE.Material>, geoms: Record<'box' | 'ball' | 'glow', THREE.BufferGeometry>) {
+    for (const k of BUCKETS) {
       const list = this.parts[k]; if (!list.length) continue;
-      const im = new THREE.InstancedMesh(geoms[k], mats[k], list.length);
-      if (k !== 'glow') list.forEach((pt, i) => im.setColorAt(i, col.set(pt.color)));
-      im.castShadow = k !== 'glow'; im.receiveShadow = k !== 'glow'; im.frustumCulled = false;
+      const base = k === 'sbox' ? 'box' : k === 'sglow' ? 'glow' : k, im = new THREE.InstancedMesh(geoms[base], mats[k] ?? mats[base], list.length);
+      if (base !== 'glow') list.forEach((pt, i) => im.setColorAt(i, col.set(pt.color)));
+      im.castShadow = base !== 'glow'; im.receiveShadow = base !== 'glow'; im.frustumCulled = false;
       if (im.instanceColor) im.instanceColor.needsUpdate = true;
       this.ims[k] = im; parent.add(im);
     }
     this.set(this.live ? 0 : 1);
-    if (!this.live) { this.parts = { box: [], ball: [], glow: [] }; this.meshes = []; }
+    if (!this.live) { this.parts = { box: [], ball: [], glow: [], sbox: [], sglow: [] }; this.meshes = []; }
   }
+
+  /** The draw call holding the replaceable building's boxes or lights, if it has any. */
+  swapped(k: 'sbox' | 'sglow') { return this.ims[k]; }
 
   /** Move the job to progress p (0 to 1). */
   set(p: number) {
     const first = this.p < 0, lo = Math.min(this.p, p), hi = Math.max(this.p, p);
     if (!first && Math.abs(p - this.p) < 1e-5) return;
-    for (const k of ['box', 'ball', 'glow'] as Bucket[]) {
+    for (const k of BUCKETS) {
       const im = this.ims[k]; if (!im) continue;
       const list = this.parts[k]; let dirty = false;
       for (let i = 0; i < list.length; i++) {

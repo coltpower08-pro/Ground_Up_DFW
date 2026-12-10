@@ -10,10 +10,13 @@ import { RenderPass } from 'three/examples/jsm/postprocessing/RenderPass.js';
 import { UnrealBloomPass } from 'three/examples/jsm/postprocessing/UnrealBloomPass.js';
 import { Atmosphere, type Weather } from './atmos';
 import { roadNet } from '../content/roads';
+import { rivalSite } from '../engine/rivals';
 import '../content/world'; // builds the road network
 import type { Deal, Game, Parcel } from '../engine/types';
 import { AIRPORTS, CITIES, FLOOD, GROUND, H, INTERMODALS, LAKES, RAILS, RIVERS, ROADS, W, blockAt, hash, industry, isTaken, urbanity, type XY } from './layout';
+import { NIGHT, RING, fade, fadeOutCopy, fadeOverride, mark } from './fade';
 import { GLOW, GLOW_RED, applyNight, buildSite, canvasTex, mat, siteKey, siteTex, type SiteModel } from './sites3d';
+import { inCorner, signalFor, signalPhase, streets, type Signal } from './streets';
 
 export type Quality = 'auto' | 'high' | 'medium' | 'low';
 export interface Gfx { cycle: boolean; weather: boolean; quality: Quality; fps?: boolean }
@@ -23,6 +26,9 @@ const ZONE_COL: Record<string, string> = { I: '#5f7fa8', C: '#d2694c', AG: '#7fa
 const ACCENT = '#d9622b';
 /** Sites are drawn a little smaller than their tiles so the streets along the tile edges stay clear. */
 const SITE_SCALE = 0.9, FI = 0.042;
+/** Street furniture: pole heights, how far a light's arm reaches over the road, how far a signal pole stands from the centre of its intersection, and which way the kit models face as drawn. */
+const LIGHT_H = 0.085, LIGHT_ARM = 0.024, LIGHT_TURN = Math.PI, SIG_H = 0.07, SIG_OFF = 0.05, SIG_TURN = 0, KIT_FRONT = Math.PI;
+const SIG_COL = [new THREE.Color(0.25, 2.6, 0.55), new THREE.Color(2.8, 2.0, 0.2), new THREE.Color(3.2, 0.28, 0.2)];
 const UNIT = new THREE.BoxGeometry(1, 1, 1);
 const FLAT = new THREE.PlaneGeometry(1, 1).rotateX(-Math.PI / 2);
 
@@ -149,18 +155,23 @@ export class Map3D {
   private hover: string | null = null;
   private pointers = new Map<number, { x: number; y: number }>();
   private drag: { x: number; y: number; moved: number; pinch: number; twist: number; mini: boolean; rotate: boolean } | null = null;
-  private sites = new Map<string, { key: string; model: SiteModel; frame: THREE.Group; frameKey: string; prog: number }>();
+  private sites = new Map<string, { key: string; model: SiteModel; frame: THREE.Group; frameKey: string; prog: number; p: Parcel }>();
+  private siteRev = 0; // bumped when a site that kit models can stand in for appears or goes
   private dt = 0.016;
   private fly: { t: number; dur: number; fx: number; fz: number; fd: number; tx: number; tz: number; td: number } | null = null;
   private lastInput = 0;
   private near: THREE.Object3D[] = []; // scenery hidden when far away
   // close-up detail: kit models stand in for the simple shapes in the few tiles around the camera
   private kit: Kit | null = null;
-  private swap = new Map<number, { kind: string; mesh: THREE.InstancedMesh; idx: number; m: THREE.Matrix4; it: number[] }[]>();
-  private hidden: { mesh: THREE.InstancedMesh; idx: number; m: THREE.Matrix4 }[] = [];
+  private swap = new Map<number, { kind: string; it: number[] }[]>();
   private detail: Partial<Record<keyof Kit, THREE.InstancedMesh[]>> = {};
-  private detailKey = 'off'; private detailR = 0;
-  private treeMat: THREE.MeshStandardMaterial | null = null; private groundMat: THREE.MeshStandardMaterial | null = null;
+  private detailKey = 'off'; private detailR = 0; private detailX = -99; private detailZ = -99;
+  // street furniture near the camera: light poles, their bulbs and pools of light, signal poles and their lamps
+  private poles!: THREE.InstancedMesh; private bulbs!: THREE.InstancedMesh; private pools!: THREE.InstancedMesh; private sigLamps!: THREE.InstancedMesh;
+  private glowIn!: THREE.MeshBasicMaterial; private poolMat!: THREE.MeshBasicMaterial;
+  private sigNear: Signal[] = []; private sigShown = new Int8Array(64);
+  private lights = streets().lightsBy; private o3 = new THREE.Object3D();
+  private treeMats: THREE.MeshStandardMaterial[] = []; private groundMat: THREE.MeshStandardMaterial | null = null;
   private season = 2;
   private flood!: THREE.InstancedMesh;
   private trucks: { road: number; t: number; speed: number; dir: 1 | -1 }[] = [];
@@ -191,7 +202,7 @@ export class Map3D {
     this.atmos.sun.shadow.mapSize.set(4096, 4096);
     try { this.setupPost(); } catch { this.composer = null; }
 
-    this.buildGround(); this.buildScenery(); this.buildTraffic(); this.buildLife();
+    this.buildGround(); this.buildScenery(); this.buildFurniture(); this.buildTraffic(); this.buildLife();
     // the single-file preview has no model files beside it, so it keeps the built-in shapes
     if (!__LOCAL_ONLY__) void loadKit(import.meta.env.BASE_URL).then((k) => { if (k) { this.kit = k; this.buildDetail(k); } });
     canvas.addEventListener('pointerdown', this.down); canvas.addEventListener('pointermove', this.move);
@@ -212,6 +223,7 @@ export class Map3D {
     // soft shading where surfaces meet: under eaves, between buildings, at the foot of walls
     this.ao = new GTAOPass(this.scene, this.camera, 4, 4);
     this.ao.blendIntensity = 0.9;
+    fadeOverride(this.ao.normalMaterial); // so shapes the detail ring has hidden do not leave ambient shading behind
     this.ao.updateGtaoMaterial({ radius: 0.09, distanceExponent: 1.4, thickness: 1.2, scale: 1.25, samples: 12, distanceFallOff: 1, screenSpaceRadius: false });
     this.ao.updatePdMaterial({ lumaPhi: 10, depthPhi: 2, normalPhi: 3, radius: 4, radiusExponent: 1, rings: 2, samples: 12 });
     this.composer.addPass(this.ao);
@@ -230,6 +242,8 @@ export class Map3D {
   debugSky(o: { hour?: number; weather?: Weather }) { this.atmos.set(o); }
   quality() { return this.level; }
   /** Frame rate (averaged over the last half second), draw calls and triangles in the last frame, and the quality tier in use. */
+/** For checking the street layer: totals, and the shopping corner and signal nearest a tile. */
+  debugStreets(x: number, z: number) { const st = streets(), by = <T extends { x: number; z: number }>(l: T[]) => l.reduce((a, b) => (Math.hypot(b.x - x, b.z - z) < Math.hypot(a.x - x, a.z - z) ? b : a)); return { signals: st.signals.length, lights: st.lights.length, corners: st.corners.length, corner: by(st.corners), signal: by(st.signals) }; }
   perf() { return { fps: this.fpsNow, calls: this.callsNow, tris: this.trisNow, level: this.level, dist: this.cam.dist }; }
   setView(v: Partial<View>) {
     const first = !this.view.game && !!v.game;
@@ -309,6 +323,7 @@ export class Map3D {
     type Item = [x: number, y: number, z: number, w: number, h: number, d: number, rot: number, color: string];
     const CH = 12, chunks = new Map<string, Record<string, Item[]>>();
     const put = (kind: string, it: Item) => { const key = `${Math.floor(it[0] / CH)},${Math.floor(it[2] / CH)}`; let c = chunks.get(key); if (!c) chunks.set(key, (c = {})); (c[kind] ??= []).push(it); };
+    const st = streets(), SHOPC = ['#f1e7d3', '#e2d2b8', '#dfe5e8', '#ecd9c2', '#d6c4a8', '#e8ece9'], SIGNC = ['#b3402e', '#2f6f73', '#c98a2b', '#3f5f8a', '#6c5a9c', '#3d7a52'], PARKED = ['#f4f1ea', '#b3402e', '#3d4248', '#2f5f8a', '#c9c5bb', '#1f2326', '#8a9198'];
     const WALLS = ['#efe6d4', '#e2d3bb', '#d9c4a6', '#c9a98c', '#e9e1d2', '#b98f73'], ROOFS = ['#8a4f3c', '#6f5a4a', '#5f666d', '#7d5b41', '#4f5459', '#9a6a4c'];
     for (let y = 0; y < H; y++) for (let x = 0; x < W; x++) {
       const b = blockAt(x, y);
@@ -320,8 +335,10 @@ export class Map3D {
           if (hash(x, y, 30 + k) < (onRoad ? 0.55 : 0.2)) continue;
           const fw = 0.14 + hash(x, y, 40 + k) * 0.08, ht = Math.max(0.25, (0.35 + hash(x, y, 50 + k) * 1.5) * (1.5 - core * 0.55) * (hash(x, y, 60 + k) < 0.12 ? 1.7 : 1));
           const cx = x + 0.17 + (k % 3) * 0.33, cz = y + 0.17 + Math.floor(k / 3) * 0.33, tint = ['#c9d6dd', '#e6dcc8', '#9fc0d6', '#f0ece2', '#7f9db3', '#d2b48f', '#b8c9c2'][Math.floor(hash(x, y, 70 + k) * 7)];
-          put('tower', [cx, 0, cz, fw, ht, fw, 0, tint]);
-          if (ht > 0.85) { put('tower', [cx, ht, cz, fw * 0.66, ht * 0.28, fw * 0.66, 0, tint]); if (hash(x, y, 80 + k) < 0.45) { put('box', [cx, ht * 1.28, cz, 0.012, 0.16 + hash(x, y, 81 + k) * 0.2, 0.012, 0, '#d5d9dc']); put('beacon', [cx, ht * 1.28 + 0.36, cz, 0.02, 0.02, 0.02, 0, '#ffffff']); } else put('box', [cx, ht * 1.28, cz, fw * 0.4, 0.03, fw * 0.3, 0, '#8d9499']); }
+          // the very tallest stay glass towers at any zoom: they are the skyline. The rest hand over to kit buildings up close.
+          const own = (ht > 0.85 ? ht * 1.28 : ht) <= 1.7;
+          put(own ? 'towerS' : 'tower', [cx, 0, cz, fw, ht, fw, 0, tint]);
+          if (ht > 0.85) { put(own ? 'towerS' : 'tower', [cx, ht, cz, fw * 0.66, ht * 0.28, fw * 0.66, 0, tint]); if (hash(x, y, 80 + k) < 0.45) { put('box', [cx, ht * 1.28, cz, 0.012, 0.16 + hash(x, y, 81 + k) * 0.2, 0.012, 0, '#d5d9dc']); put('beacon', [cx, ht * 1.28 + 0.36, cz, 0.02, 0.02, 0.02, 0, '#ffffff']); } else put('box', [cx, ht * 1.28, cz, fw * 0.4, 0.03, fw * 0.3, 0, '#8d9499']); }
           else { put('box', [cx - fw * 0.15, ht, cz, fw * 0.45, 0.025, fw * 0.35, 0, '#8d9499']); if (hash(x, y, 82 + k) < 0.3) put('box', [cx + fw * 0.25, ht, cz + fw * 0.2, 0.03, 0.04, 0.03, 0, '#a9b0b5']); }
           put('box', [cx, 0, cz, fw * 1.25, 0.03, fw * 1.25, 0, '#cfc8b8']); // podium
         }
@@ -335,12 +352,23 @@ export class Map3D {
         if (any) { for (let k = 0; k < 4; k++) put('tree', [x + hash(x, y, 27 + k), 0, y + 0.92 + hash(x, y, 28 + k) * 0.07, 0.07, 0.08, 0.07, 0, '#6a8f52']); continue; }
       }
       if (u > 0.25) {
-        const dense = u > 0.55, n = dense ? 4 : 3;
+        const dense = u > 0.55, n = dense ? 4 : 3, shops = st.cornersBy.get(y * W + x);
+        // a strip centre on the corner of a signalised intersection: storefronts set back behind their parking, a pad building out by the street, a pylon sign
+        for (const c of shops ?? []) {
+          const front = c.sz > 0 ? Math.PI : 0, bw = 0.082, sd = Math.round(c.x * 7 + c.z * 13 + c.sx + c.sz * 2);
+          put('lot', [c.x + c.sx * 0.255, 0.002, c.z + c.sz * 0.2, 0.37, 0.004, 0.22, 0, '#ffffff']);
+          for (let i = 0; i < c.bays; i++) put('shop', [c.x + c.sx * (0.105 + i * bw), 0, c.z + c.sz * 0.385, bw - 0.003, 0.04 + hash(sd, i, 320) * 0.014, 0.1, front, SHOPC[Math.floor(hash(sd, i, 321) * SHOPC.length)]]);
+          put('lamp', [c.x + c.sx * (0.064 + (c.bays * bw) / 2), 0.02, c.z + c.sz * 0.332, c.bays * bw * 0.9, 0.007, 0.004, 0, '#ffffff']);
+          if (c.pad) { put('shop', [c.x + c.sx * 0.4, 0, c.z + c.sz * 0.14, 0.07, 0.036, 0.075, front + Math.PI, SHOPC[Math.floor(hash(sd, 9, 321) * SHOPC.length)]]); put('lamp', [c.x + c.sx * 0.4, 0.018, c.z + c.sz * 0.18, 0.06, 0.006, 0.004, 0, '#ffffff']); }
+          for (let row = 0; row < 2; row++) for (let i = 0; i < 10; i++) { const px = c.x + c.sx * (0.09 + i * 0.033), pz = c.z + c.sz * (0.2 + row * 0.07); if (hash(sd, row * 10 + i, 322) < 0.5 && !(c.pad && Math.abs(px - (c.x + c.sx * 0.4)) < 0.05 && row === 0)) put('cow', [px, 0.005, pz, 0.017, 0.011, 0.032, 0, PARKED[Math.floor(hash(sd, row * 10 + i, 323) * PARKED.length)]]); }
+          put('cow', [c.x + c.sx * 0.085, 0, c.z + c.sz * 0.085, 0.007, 0.085, 0.007, 0, '#5c6166']); put('cow', [c.x + c.sx * 0.085, 0.062, c.z + c.sz * 0.085, 0.044, 0.03, 0.01, Math.PI / 4 * c.sx * c.sz, SIGNC[Math.floor(hash(sd, 3, 324) * SIGNC.length)]]);
+        }
         for (let k = 0; k < n * n; k++) {
           if (hash(x, y, 2 + k) > (dense ? 0.9 : 0.55)) continue;
           const hx = x + (k % n + 0.5) / n + (hash(x, y, 12 + k) - 0.5) * 0.08, hz = y + (Math.floor(k / n) + 0.5) / n + (hash(x, y, 22 + k) - 0.5) * 0.08, turn = hash(x, y, 32 + k) < 0.5;
+          if (shops?.some((c) => inCorner(c, hx, hz))) continue;
           const big = dense && u > 0.8 && hash(x, y, 42 + k) < 0.12;
-          if (big) { put('tower', [hx, 0, hz, 0.13, 0.12 + hash(x, y, 43 + k) * 0.22, 0.11, 0, '#d9d2c2']); continue; }
+          if (big) { put('towerS', [hx, 0, hz, 0.13, 0.12 + hash(x, y, 43 + k) * 0.22, 0.11, 0, '#d9d2c2']); continue; }
           const hw = (dense ? 0.07 : 0.085) + hash(x, y, 52 + k) * 0.03, hd = dense ? 0.055 : 0.065, hh = 0.034 + hash(x, y, 62 + k) * 0.012;
           put('house', [hx, 0, hz, hw, hh, hd, turn ? Math.PI / 2 : 0, WALLS[Math.floor(hash(x, y, 72 + k) * WALLS.length)]]);
           put('roof', [hx, hh, hz, hw * 1.12, 0.026, hd * 1.16, turn ? Math.PI / 2 : 0, ROOFS[Math.floor(hash(x, y, 82 + k) * ROOFS.length)]]);
@@ -365,7 +393,7 @@ export class Map3D {
     // every Texas town has a water tower
     for (const c of CITIES) { if (c.core) continue; const px = c.x + 0.36, pz = c.y + 0.3; if (!free(px, pz)) continue; put('silo', [px, 0, pz, 0.026, 0.19, 0.026, 0, '#dfe5e8']); put('ball', [px, 0.16, pz, 0.12, 0.085, 0.12, 0, hash(Math.round(c.x), Math.round(c.y), 5) < 0.5 ? '#eef2f4' : '#bfd9e6']); }
     // landmarks: a ball-topped observation tower downtown, and a domed stadium
-    const dal = CITIES.find((c) => c.name === 'Dallas'), arl = CITIES.find((c) => c.name === 'Arlington');
+    const dal = CITIES.find((c) => c.name === 'DALLAS'), arl = CITIES.find((c) => c.name === 'ARLINGTON');
     if (dal) { put('silo', [dal.x - 0.75, 0, dal.y + 0.55, 0.035, 1.35, 0.035, 0, '#c9ccd0']); put('ball', [dal.x - 0.75, 1.3, dal.y + 0.55, 0.2, 0.2, 0.2, 0, '#e3e9ec']); put('beacon', [dal.x - 0.75, 1.5, dal.y + 0.55, 0.03, 0.03, 0.03, 0, '#ffffff']); }
     if (arl && free(arl.x + 0.8, arl.y - 0.5)) { put('silo', [arl.x + 0.8, 0, arl.y - 0.5, 0.52, 0.11, 0.52, 0, '#e6e9ec']); put('ball', [arl.x + 0.8, 0.06, arl.y - 0.5, 0.5, 0.2, 0.5, 0, '#f1f3f4']); }
     // transmission lines across the open country
@@ -381,16 +409,29 @@ export class Map3D {
     const win = canvasTex(64, 128, (c) => { c.fillStyle = '#ffffff'; c.fillRect(0, 0, 64, 128); for (let yy = 0; yy < 16; yy++) for (let xx = 0; xx < 4; xx++) { c.fillStyle = hash(xx, yy, 3) < 0.22 ? '#f6e3a8' : hash(xx, yy, 4) < 0.5 ? '#5d7f96' : '#6f93aa'; c.fillRect(xx * 16 + 2, yy * 8 + 1.5, 12, 5); } }, true);
     const winLit = canvasTex(64, 128, (c) => { c.fillStyle = '#000'; c.fillRect(0, 0, 64, 128); for (let yy = 0; yy < 16; yy++) for (let xx = 0; xx < 4; xx++) { const r = hash(xx, yy, 3), q = hash(xx, yy, 9); if (r < 0.22 || q < 0.3) { c.fillStyle = q < 0.06 ? '#cfe6ff' : r < 0.22 ? '#ffe0a8' : '#ffc878'; c.fillRect(xx * 16 + 2, yy * 8 + 1.5, 12, 5); } } }, true);
     const glass = new THREE.MeshStandardMaterial({ map: rep(win, 2, 5), roughness: 0.16, metalness: 0.5, envMapIntensity: 1.35, emissive: '#ffffff', emissiveMap: rep(winLit, 2, 5), emissiveIntensity: 0 }), cap = mat('#8d9499');
-    this.towerGlass.push(glass);
+    // the far-view shapes that kit models replace up close get materials of their own, which hide inside the detail ring
+    const out = <T extends THREE.Material>(m: T) => fade(m.clone() as T, 'out');
+    const glassS = out(glass), capS = out(cap), leaf = out(mat('#ffffff', { rough: 1 }));
+    this.towerGlass.push(glass, glassS); this.treeMats.push(mat('#ffffff', { rough: 1 }), leaf);
+    for (const m of [wall, dock, roof]) fade(m, 'out');
+    // a plain storefront: sign band over glass and a door
+    const shopFront = canvasTex(64, 32, (c) => { c.fillStyle = '#ffffff'; c.fillRect(0, 0, 64, 32); c.fillStyle = '#d9d2c4'; c.fillRect(0, 0, 64, 4); c.fillStyle = '#b9b2a3'; c.fillRect(6, 6, 52, 6); c.fillStyle = '#4f6878'; c.fillRect(4, 15, 56, 17); c.fillStyle = '#e9e4d8'; for (const x of [22, 40]) c.fillRect(x, 15, 2, 17); c.fillStyle = '#39505e'; c.fillRect(27, 18, 10, 14); });
+    const shopLit = canvasTex(64, 32, (c) => { c.fillStyle = '#000'; c.fillRect(0, 0, 64, 32); c.fillStyle = '#ffd9a0'; c.fillRect(4, 15, 56, 17); c.fillStyle = '#fff1cf'; c.fillRect(6, 6, 52, 6); });
+    const shopM = fade(new THREE.MeshStandardMaterial({ map: shopFront, roughness: 0.8, emissive: '#ffffff', emissiveMap: shopLit, emissiveIntensity: 0 }), 'out'), shopWall = out(mat('#ffffff')), shopRoof = out(mat('#b9b5ab', { rough: 0.9 }));
+    this.towerGlass.push(shopM);
+    const lotTex = canvasTex(64, 64, (c) => { c.fillStyle = '#5f5d59'; c.fillRect(0, 0, 64, 64); c.fillStyle = '#d9d4c6'; for (let i = 0; i < 11; i++) { c.fillRect(4 + i * 5.6, 14, 0.9, 12); c.fillRect(4 + i * 5.6, 36, 0.9, 12); } });
     const geo: Record<string, { g: THREE.BufferGeometry; m: THREE.Material | THREE.Material[]; near: boolean; shadow: boolean }> = {
-      house: { g: UNIT, m: mat('#ffffff'), near: true, shadow: true },
-      roof: { g: new THREE.ConeGeometry(0.707, 1, 4).rotateY(Math.PI / 4).translate(0, 0, 0), m: mat('#ffffff', { rough: 0.95 }), near: true, shadow: true },
-      tree: { g: new THREE.IcosahedronGeometry(0.5, 1).translate(0, 0.1, 0), m: (this.treeMat = mat('#ffffff', { rough: 1 }) as THREE.MeshStandardMaterial), near: true, shadow: true },
+      house: { g: UNIT, m: out(mat('#ffffff')), near: true, shadow: true },
+      roof: { g: new THREE.ConeGeometry(0.707, 1, 4).rotateY(Math.PI / 4).translate(0, 0, 0), m: out(mat('#ffffff', { rough: 0.95 })), near: true, shadow: true },
+      tree: { g: new THREE.IcosahedronGeometry(0.5, 0).translate(0, 0.1, 0), m: leaf, near: true, shadow: true },
       ware: { g: UNIT, m: [wall, wall, roof, roof, dock, wall], near: false, shadow: true },
       tower: { g: UNIT, m: [glass, glass, cap, cap, glass, glass], near: false, shadow: true },
+      towerS: { g: UNIT, m: [glassS, glassS, capS, capS, glassS, glassS], near: false, shadow: true },
+      shop: { g: UNIT, m: [shopWall, shopWall, shopRoof, shopRoof, shopM, shopWall], near: true, shadow: true },
+      lot: { g: UNIT, m: new THREE.MeshStandardMaterial({ map: lotTex, roughness: 0.95 }), near: true, shadow: false },
       silo: { g: new THREE.CylinderGeometry(0.5, 0.5, 1, 10), m: mat('#ffffff', { metal: 0.4, rough: 0.5 }), near: true, shadow: true },
       box: { g: UNIT, m: mat('#ffffff'), near: false, shadow: true },
-      pine: { g: new THREE.ConeGeometry(0.5, 1, 7), m: mat('#ffffff', { rough: 1 }), near: true, shadow: true },
+      pine: { g: new THREE.ConeGeometry(0.5, 1, 7), m: leaf, near: true, shadow: true },
       ball: { g: new THREE.SphereGeometry(0.5, 16, 10), m: mat('#ffffff', { rough: 0.5, metal: 0.2 }), near: false, shadow: true },
       cow: { g: UNIT, m: mat('#ffffff'), near: true, shadow: false },
       pool: { g: UNIT, m: mat('#ffffff', { rough: 0.15 }), near: true, shadow: false },
@@ -400,25 +441,47 @@ export class Map3D {
     const o = new THREE.Object3D(), col = new THREE.Color();
     for (const c of chunks.values()) for (const kind of Object.keys(c)) {
       const items = c[kind], def = geo[kind], im = new THREE.InstancedMesh(def.g, def.m, items.length);
-      const swappable = kind === 'house' || kind === 'roof' || kind === 'tree' || kind === 'pine' || kind === 'ware';
+      const swappable = kind === 'house' || kind === 'tree' || kind === 'pine' || kind === 'ware' || kind === 'towerS' || kind === 'shop';
       items.forEach(([x, y, z, w, h, d, r, color], i) => {
         o.position.set(x, y + h / 2, z); o.scale.set(w, h, d); o.rotation.set(0, r, 0); o.updateMatrix(); im.setMatrixAt(i, o.matrix); im.setColorAt(i, col.set(color));
-        if (swappable) { const key = Math.floor(z) * W + Math.floor(x); (this.swap.get(key) ?? this.swap.set(key, []).get(key)!).push({ kind, mesh: im, idx: i, m: o.matrix.clone(), it: [x, y, z, w, h, d, r] }); }
+        if (swappable && y === 0) { const key = Math.floor(z) * W + Math.floor(x); (this.swap.get(key) ?? this.swap.set(key, []).get(key)!).push({ kind, it: [x, y, z, w, h, d, r] }); }
       });
       im.castShadow = def.shadow; im.receiveShadow = def.m !== GLOW && def.m !== GLOW_RED; im.computeBoundingSphere();
+      if (kind === 'lot') im.renderOrder = -1;
+      if (swappable || kind === 'roof') mark(im, 'out');
       if (def.near) this.near.push(im);
       this.scene.add(im);
     }
   }
 
+  /** Street furniture that does not depend on the kit: light poles, bulbs, pools of light on the pavement, and signal lamps. */
+  private buildFurniture() {
+    const N = 460, S = 240;
+    this.poles = new THREE.InstancedMesh(UNIT, mat('#5a6066', { rough: 0.6, metal: 0.4 }), N * 2 + S * 4);
+    this.glowIn = fade(GLOW.clone(), 'in');
+    this.bulbs = new THREE.InstancedMesh(UNIT, this.glowIn, N);
+    const pool = canvasTex(64, 64, (c) => { const g = c.createRadialGradient(32, 32, 2, 32, 32, 31); g.addColorStop(0, 'rgba(255,214,150,1)'); g.addColorStop(0.45, 'rgba(255,200,130,.35)'); g.addColorStop(1, 'rgba(255,190,120,0)'); c.fillStyle = g; c.fillRect(0, 0, 64, 64); });
+    this.poolMat = fade(new THREE.MeshBasicMaterial({ map: pool, transparent: true, opacity: 0, depthWrite: false, blending: THREE.AdditiveBlending, fog: false }), 'in');
+    this.poolMat.visible = false;
+    this.pools = new THREE.InstancedMesh(FLAT, this.poolMat, N);
+    this.sigLamps = new THREE.InstancedMesh(UNIT, new THREE.MeshBasicMaterial({ color: '#ffffff', fog: false }), S * 4);
+    this.sigLamps.setColorAt(0, new THREE.Color(1, 1, 1));
+    this.sigShown = new Int8Array(S);
+    for (const im of [this.poles, this.bulbs, this.pools, this.sigLamps]) { im.count = 0; im.frustumCulled = false; im.visible = false; this.scene.add(im); }
+    this.pools.renderOrder = 2;
+  }
   /** Instanced meshes for the kit models, sized for the busiest neighbourhood the detail ring can cover. */
   private buildDetail(kit: Kit) {
-    const CAP: Record<keyof Kit, number> = { house: 260, ware: 60, tree: 520, fall: 420, pine: 260, car: 160 };
+    const CAP: Record<keyof Kit, number> = { house: 300, ware: 60, tree: 520, fall: 420, pine: 260, car: 160, shop: 60, mid: 80, tower: 60, light: 460, signal: 960 };
     const TINT = ['#ffffff', '#f2ead8', '#e6eef2', '#f6efe4', '#e9e2d2', '#dfe8ea'], col = new THREE.Color();
     for (const g of Object.keys(kit) as (keyof Kit)[]) {
+      const windows = g === 'shop' || g === 'mid' || g === 'tower';
       this.detail[g] = kit[g].map((m) => {
+        // every kit model draws only inside the detail ring, which is how it fades in rather than popping
+        if (g !== 'car') for (const mt of m.mat) fade(mt, 'in', windows);
         const im = new THREE.InstancedMesh(m.geo, m.mat, CAP[g]);
-        im.count = 0; im.frustumCulled = false; im.castShadow = true; im.receiveShadow = true; im.visible = false;
+        im.count = 0; im.frustumCulled = false; im.castShadow = g !== 'light' && g !== 'signal'; im.receiveShadow = true; im.visible = false;
+        if (g !== 'car') mark(im, 'in');
         if (g === 'car' || g === 'house') for (let i = 0; i < CAP[g]; i++) im.setColorAt(i, col.set(TINT[Math.floor(hash(i, m.geo.id, 7) * TINT.length)]));
         this.scene.add(im);
         return im;
@@ -426,41 +489,102 @@ export class Map3D {
     }
     this.detailKey = 'stale'; if (this.groundMat) this.groundMat.userData.seasoned = false;
   }
-  /** Swap the simple shapes for kit models in the tiles around the camera, and put the simple ones back as it moves on. */
+  /**
+   * Fill the area around the camera with close-up detail: kit models where the far view has simple shapes, plus the
+   * streetlights and traffic signals. Nothing is taken away from the far view here: each material decides pixel by pixel
+   * whether it is inside the ring (see fade.ts), so the two blend where they meet and the ring can follow the camera smoothly.
+   */
   private updateDetail(lv: string, c: { tx: number; tz: number; dist: number }) {
-    const kit = this.kit;
-    if (!kit) return;
-    const on = lv !== 'low' && c.dist < 13 && this.started, R = lv === 'high' ? 5 : 3.5, cx = Math.floor(c.tx), cz = Math.floor(c.tz);
-    const key = on ? `${cx},${cz},${R},${this.season}` : 'off';
-    if (key === this.detailKey) return;
-    this.detailKey = key; this.detailR = on ? R : 0;
-    const touched = new Set<THREE.InstancedMesh>(), ZERO = new THREE.Matrix4().makeScale(0, 0, 0), o = new THREE.Object3D();
-    for (const e of this.hidden) { e.mesh.setMatrixAt(e.idx, e.m); touched.add(e.mesh); }
-    this.hidden = [];
-    for (const list of Object.values(this.detail)) for (const im of list ?? []) im.count = 0;
-    if (on) {
+    const near = c.dist < 13 && this.started, kit = lv !== 'low' ? this.kit : null;
+    const R = lv === 'high' ? 4.4 : lv === 'medium' ? 3.2 : 2.6, open = kit && near ? Math.min(1, (13 - c.dist) / 2.5) : 0;
+    RING.value.set(c.tx, c.tz, open > 0 ? (R + 1) * open - 1 : -1, 0.7);
+    this.detailR = open > 0 ? Math.max(0, RING.value.z) : 0;
+    const key = near ? `${kit ? 1 : 0}|${R}|${this.season}|${this.siteRev}` : 'off';
+    // refill when something changed, or when the camera has moved half a tile since the last fill
+    if (key === this.detailKey && (!near || Math.hypot(c.tx - this.detailX, c.tz - this.detailZ) < 0.5)) return;
+    this.detailKey = key; this.detailX = c.tx; this.detailZ = c.tz;
+    for (const [g, list] of Object.entries(this.detail)) if (g !== 'car') for (const im of list ?? []) im.count = 0;
+    // fill out to the ring, plus half its dithered band, plus the half tile the camera can move before the next fill
+    const o = this.o3, P = R + 0.9, P2 = P * P, cx = c.tx, cz = c.tz;
+    let np = 0, nb = 0, ns = 0;
+    this.sigNear.length = 0;
+    if (near) {
       const put = (group: keyof Kit, v: number, x: number, z: number, rot: number, sx: number, sy: number, sz: number) => {
-        const im = this.detail[group]![v % this.detail[group]!.length];
-        if (im.count >= im.instanceMatrix.count) return false;
-        o.position.set(x, 0.004, z); o.rotation.set(0, rot, 0); o.scale.set(sx, sy, sz); o.updateMatrix(); im.setMatrixAt(im.count++, o.matrix);
-        return true;
+        const list = this.detail[group]!;
+        // if this model is full, the next one along takes it, so nothing is left as a hole
+        for (let k = 0; k < list.length; k++) { const im = list[(v + k) % list.length]; if (im.count >= im.instanceMatrix.count) continue; o.position.set(x, 0.004, z); o.rotation.set(0, rot, 0); o.scale.set(sx, sy, sz); o.updateMatrix(); im.setMatrixAt(im.count++, o.matrix); return; }
       };
-      for (let tz = cz - Math.ceil(R); tz <= cz + Math.ceil(R); tz++) for (let tx = cx - Math.ceil(R); tx <= cx + Math.ceil(R); tx++) {
-        if (tx < 0 || tz < 0 || tx >= W || tz >= H || Math.hypot(tx - cx, tz - cz) > R) continue;
-        for (const e of this.swap.get(tz * W + tx) ?? []) {
-          const [x, , z, w, h, d, r] = e.it, v = Math.floor(hash(Math.round(x * 97), Math.round(z * 89), 5) * 60);
-          let ok = true;
-          if (e.kind === 'house') { const s = Math.max(w, d) * 1.55; ok = put('house', v, x, z, r + Math.floor(hash(Math.round(x * 31), Math.round(z * 37), 6) * 2) * Math.PI, s, s, s); }
-          else if (e.kind === 'ware') { const m = kit.ware[v % kit.ware.length]; ok = put('ware', v, x, z, r, w / m.sx, (Math.max(h * 2.4, Math.min(w, d) * 0.55)) / m.h, d / m.sz); }
-          else if (e.kind === 'tree') { const fall = this.season === 3 && v % 10 < 7, group = fall ? 'fall' : 'tree', m = kit[group][v % kit[group].length], s = (h * 1.45 + 0.02) / m.h; ok = put(group, v, x, z, v, s, s, s); }
-          else if (e.kind === 'pine') { const m = kit.pine[v % kit.pine.length], s = (h * 1.25 + 0.02) / m.h; ok = put('pine', v, x, z, v, s, s, s); }
-          if (!ok) continue; // out of room for this model: leave the simple shape in place
-          e.mesh.setMatrixAt(e.idx, ZERO); touched.add(e.mesh); this.hidden.push(e);
+      const pole = (x: number, y: number, z: number, w: number, h: number, d: number, rot: number) => { if (np >= this.poles.instanceMatrix.count) return; o.position.set(x, y + h / 2, z); o.rotation.set(0, rot, 0); o.scale.set(w, h, d); o.updateMatrix(); this.poles.setMatrixAt(np++, o.matrix); };
+      /** One kit building standing in for a simple shape: kind, footprint centre, size, facing, and a number that picks the model. */
+      const stand = (kind: string, x: number, z: number, w: number, h: number, d: number, r: number, v: number, exact: boolean) => {
+        if (!kit) return;
+        if (kind === 'house') { const s = Math.max(w, d) * 1.55; put('house', v, x, z, r + Math.floor(hash(Math.round(x * 31), Math.round(z * 37), 6) * 2) * Math.PI, s, s, s); }
+        else if (kind === 'ware') { const m = kit.ware[v % kit.ware.length]; put('ware', v, x, z, r, w / m.sx, (Math.max(h * (exact ? 1.15 : 2.4), Math.min(w, d) * (exact ? 0.3 : 0.55))) / m.h, d / m.sz); }
+        else if (kind === 'tree') { const fall = this.season === 3 && v % 10 < 7, group = fall ? 'fall' : 'tree', m = kit[group][v % kit[group].length], s = (h * 1.45 + 0.02) / m.h; put(group, v, x, z, v, s, s, s); }
+        else if (kind === 'pine') { const m = kit.pine[v % kit.pine.length], s = (h * 1.25 + 0.02) / m.h; put('pine', v, x, z, v, s, s, s); }
+        else if (kind === 'shop') { const m = kit.shop[v % kit.shop.length], s = (w / m.sx + d / m.sz) / 2, hh = Math.max(h * 1.25, Math.min(0.12, s * m.h)); put('shop', v, x, z, r + KIT_FRONT, w / m.sx, hh / m.h, d / m.sz); }
+        else if (exact) {
+          // a rival's office or apartment block: a row of kit buildings across the footprint, each close to its natural shape
+          const n = Math.max(1, Math.round(w / Math.max(d, 0.12))), bw = w / n, group = h / bw > 1.3 ? 'tower' : 'mid';
+          for (let i = 0; i < n; i++) { const m = kit[group][(v + i) % kit[group].length], nat = bw * m.h, hh = Math.max(nat * 0.75, Math.min(nat * 1.5, h)); put(group, v + i, x - w / 2 + (i + 0.5) * bw, z, r + KIT_FRONT, bw / m.sx, hh / m.h, d / m.sz); }
+        } else {
+          // a downtown tower or a mid-rise: the footprint grows toward the model's own proportions so the windows are not stretched
+          const total = h > 0.85 ? h * 1.28 : h, group = total < 0.5 ? 'mid' : 'tower', m = kit[group][v % kit[group].length], fp = Math.max(Math.max(w, d) * 0.95, Math.min(0.26, Math.max(w, d) * 1.45, total / m.h));
+          put(group, v, x, z, Math.floor(hash(v, 3, 8) * 4) * (Math.PI / 2), fp, total / m.h, fp);
+        }
+      };
+      const T = Math.ceil(P) + 1, tx0 = Math.floor(cx), tz0 = Math.floor(cz), lightM = kit?.light[0], sigM = kit?.signal[0];
+      for (let tz = tz0 - T; tz <= tz0 + T; tz++) for (let tx = tx0 - T; tx <= tx0 + T; tx++) {
+        if (tx < 0 || tz < 0 || tx >= W || tz >= H) continue;
+        const k = tz * W + tx;
+        if (kit) for (const e of this.swap.get(k) ?? []) {
+          const [x, , z, w, h, d, r] = e.it;
+          if ((x - cx) * (x - cx) + (z - cz) * (z - cz) > P2) continue;
+          stand(e.kind === 'towerS' ? 'tower' : e.kind, x, z, w, h, d, r, Math.floor(hash(Math.round(x * 97), Math.round(z * 89), 5) * 60), false);
+        }
+        for (const l of this.lights.get(k) ?? []) {
+          if ((l.x - cx) * (l.x - cx) + (l.z - cz) * (l.z - cz) > P2 || nb >= this.bulbs.instanceMatrix.count) continue;
+          const ax = Math.sin(l.rot), az = Math.cos(l.rot);
+          if (lightM) put('light', 0, l.x, l.z, l.rot + LIGHT_TURN, LIGHT_H / lightM.h, LIGHT_H / lightM.h, LIGHT_H / lightM.h);
+          else { pole(l.x, 0, l.z, 0.006, LIGHT_H, 0.006, 0); pole(l.x + ax * 0.012, LIGHT_H - 0.004, l.z + az * 0.012, 0.005, 0.004, 0.028, l.rot); }
+          o.rotation.set(0, l.rot, 0); o.position.set(l.x + ax * LIGHT_ARM, LIGHT_H - 0.006, l.z + az * LIGHT_ARM); o.scale.set(0.012, 0.004, 0.016); o.updateMatrix(); this.bulbs.setMatrixAt(nb, o.matrix);
+          o.rotation.set(0, 0, 0); o.position.set(l.x + ax * 0.05, 0.019, l.z + az * 0.05); o.scale.set(0.34, 1, 0.34); o.updateMatrix(); this.pools.setMatrixAt(nb, o.matrix); nb++;
         }
       }
+      // signals: a pole on each corner. The two on one diagonal face north-south traffic, the other two east-west.
+      for (const sg of streets().signals) {
+        if ((sg.x - cx) * (sg.x - cx) + (sg.z - cz) * (sg.z - cz) > P2 || ns >= this.sigShown.length) continue;
+        let q = 0;
+        for (const dx of [-1, 1]) for (const dz of [-1, 1]) {
+          const px = sg.x + dx * SIG_OFF, pz = sg.z + dz * SIG_OFF, nsAxis = dx * dz < 0, rot = nsAxis ? (dz > 0 ? Math.PI : 0) : dx > 0 ? -Math.PI / 2 : Math.PI / 2;
+          if (sigM) put('signal', 0, px, pz, rot + SIG_TURN, SIG_H / sigM.h, SIG_H / sigM.h, SIG_H / sigM.h); else pole(px, 0, pz, 0.006, SIG_H, 0.006, 0);
+          o.rotation.set(0, rot, 0); o.position.set(px + Math.sin(rot) * 0.006, SIG_H - 0.012, pz + Math.cos(rot) * 0.006); o.scale.set(0.012, 0.016, 0.008); o.updateMatrix(); this.sigLamps.setMatrixAt(ns * 4 + q++, o.matrix);
+        }
+        this.sigShown[ns] = -1; this.sigNear.push(sg); ns++;
+      }
+      // rival projects: their finished buildings use the same kit models
+      if (kit) for (const s of this.sites.values()) {
+        if (!s.model.slots) continue;
+        const gx = s.model.group.position.x, gz = s.model.group.position.z;
+        if ((gx + s.p.tile.w / 2 - cx) ** 2 + (gz + s.p.tile.h / 2 - cz) ** 2 > P2) continue;
+        s.model.slots.forEach((sl, i) => stand(sl.kind, gx + sl.x * SITE_SCALE, gz + sl.z * SITE_SCALE, sl.w * SITE_SCALE, sl.h, sl.d * SITE_SCALE, sl.r, Math.round(gx * 7 + gz * 13) + i, true));
+      }
     }
-    for (const m of touched) m.instanceMatrix.needsUpdate = true;
     for (const [g, list] of Object.entries(this.detail)) if (g !== 'car') for (const im of list ?? []) { im.visible = im.count > 0; im.instanceMatrix.needsUpdate = true; }
+    this.poles.count = np; this.bulbs.count = this.pools.count = nb; this.sigLamps.count = ns * 4;
+    for (const im of [this.poles, this.bulbs, this.pools, this.sigLamps]) { im.visible = im.count > 0; im.instanceMatrix.needsUpdate = true; }
+  }
+  /** Turn the signal lamps near the camera to whatever each signal is showing now. Only touches a lamp when its light changes. */
+  private updateSignals(t: number) {
+    let dirty = false;
+    for (let i = 0; i < this.sigNear.length; i++) {
+      const ph = signalPhase(this.sigNear[i].off, t);
+      if (ph === this.sigShown[i]) continue;
+      this.sigShown[i] = ph; dirty = true;
+      // lamp order matches the pole order above: (-1,-1) and (1,1) face east-west traffic, (-1,1) and (1,-1) north-south
+      for (let q = 0; q < 4; q++) this.sigLamps.setColorAt(i * 4 + q, SIG_COL[signalFor(ph, q === 1 || q === 2)]);
+    }
+    if (dirty && this.sigLamps.instanceColor) this.sigLamps.instanceColor.needsUpdate = true;
   }
   /** Winter, spring, summer or autumn from the game calendar: the grass and the trees change with it. */
   private applySeason() {
@@ -469,7 +593,7 @@ export class Map3D {
     this.season = s;
     const GROUND = ['#e6d9b8', '#f4ffe6', '#ffffff', '#f3e6c4'], TREES = ['#b9a384', '#eaffd8', '#ffffff', '#e9b46a'];
     if (this.groundMat) { this.groundMat.color.set(GROUND[s]); this.groundMat.userData.seasoned = true; }
-    this.treeMat?.color.set(TREES[s]);
+    for (const m of this.treeMats) m.color.set(TREES[s]);
     // bare, grey-brown crowns in winter for the close-up trees too
     for (const g of ['tree', 'fall'] as const) for (const m of this.kit?.[g] ?? []) for (const mt of m.mat) { const sm = mt as THREE.MeshStandardMaterial; sm.userData.base ??= sm.color.clone(); sm.color.copy(sm.userData.base as THREE.Color).multiply(new THREE.Color(s === 0 ? '#b7a68c' : '#ffffff')); }
   }
@@ -587,7 +711,8 @@ export class Map3D {
     if (Math.abs(night - this.nightApplied) > 0.015) {
       this.nightApplied = night;
       const k = Math.max(0, (night - 0.25) / 0.75);
-      GLOW.opacity = GLOW_RED.opacity = k; GLOW.visible = GLOW_RED.visible = k > 0.01;
+      GLOW.opacity = GLOW_RED.opacity = this.glowIn.opacity = k; GLOW.visible = GLOW_RED.visible = this.glowIn.visible = k > 0.01;
+      this.poolMat.opacity = k * 0.5; this.poolMat.visible = k > 0.01; NIGHT.value = k;
       for (const m of this.towerGlass) m.emissiveIntensity = k * 0.95;
       for (const s of this.sites.values()) applyNight(s.model.group, k);
       this.water.roughness = 0.1 + night * 0.28;
@@ -607,22 +732,23 @@ export class Map3D {
     for (const d of g.deals) if (d.phase !== 'dead') dealBy.set(d.parcelId, d);
     for (const p of g.parcels) {
       const cur = this.sites.get(p.id);
-      if (!this.view.visible.has(p.id)) { if (cur) { this.dropSite(cur); this.sites.delete(p.id); } continue; }
-      const d = dealBy.get(p.id), lite = this.level === 'low', key = siteKey(p, d, g.day) + (lite ? '|lite' : '') + (d ? g.firmName : '');
+      if (!this.view.visible.has(p.id)) { if (cur) { if (cur.model.slots) this.siteRev++; this.dropSite(cur); this.sites.delete(p.id); } continue; }
+      const d = dealBy.get(p.id), lite = this.level === 'low', rv = d ? null : rivalSite(g, p), swap = !!rv && rv.prog >= 1 && !lite && !!this.kit;
+      const key = siteKey(p, d, g.day) + (lite ? '|lite' : '') + (d ? g.firmName : '') + (rv ? `|${rv.type}|${rv.prog < 1 ? 'b' : 'd'}|${rv.leased}|${swap ? 1 : 0}|${rv.firm}` : '');
       const mine = !!d && d.phase !== 'sold', sel = this.view.selParcel === p.id, hov = this.hover === p.id;
       const oc = this.overlayColor(p);
       const frameKey = [sel, hov, mine, p.status, oc, this.view.pulse === p.id].join('|');
       let s = cur;
       if (!s || s.key !== key) {
-        if (s) { this.scene.remove(s.model.group); disposeGroup(s.model.group); }
-        const model = buildSite(p, d, { firm: g.firmName, lite, day: g.day }); model.group.scale.set(SITE_SCALE, 1, SITE_SCALE); model.group.position.x += (p.tile.w * (1 - SITE_SCALE)) / 2; model.group.position.z += (p.tile.h * (1 - SITE_SCALE)) / 2; applyNight(model.group, Math.max(0, (this.atmos.night - 0.25) / 0.75)); this.scene.add(model.group);
-        s = { key, model, frame: s?.frame ?? new THREE.Group(), frameKey: s?.frameKey ?? '', prog: -1 };
+        if (s) { this.scene.remove(s.model.group); disposeGroup(s.model.group); if (s.model.slots) this.siteRev++; }
+        const model = buildSite(p, d, { firm: g.firmName, lite, day: g.day, rival: rv, swap: swap ? fadeOutCopy : undefined }); if (model.slots) this.siteRev++; model.group.scale.set(SITE_SCALE, 1, SITE_SCALE); model.group.position.x += (p.tile.w * (1 - SITE_SCALE)) / 2; model.group.position.z += (p.tile.h * (1 - SITE_SCALE)) / 2; applyNight(model.group, Math.max(0, (this.atmos.night - 0.25) / 0.75)); this.scene.add(model.group);
+        s = { key, model, frame: s?.frame ?? new THREE.Group(), frameKey: s?.frameKey ?? '', prog: -1, p };
         if (!cur) this.scene.add(s.frame);
         this.sites.set(p.id, s);
       }
       if (s.model.setProgress) {
         // a job under way: ease the model toward where the schedule really is, so work advances smoothly between days
-        const target = d?.con ? Math.min(1, d.con.daysDone / Math.max(1, d.con.daysTotal)) : 1;
+        const target = d?.con ? Math.min(1, d.con.daysDone / Math.max(1, d.con.daysTotal)) : rv ? rv.prog : 1;
         s.prog = s.prog < 0 || Math.abs(target - s.prog) > 0.2 ? target : s.prog + (target - s.prog) * Math.min(1, this.dt * 2.2);
         s.model.setProgress(s.prog);
       }
@@ -771,8 +897,9 @@ export class Map3D {
     this.flood.visible = this.view.overlay === 'flood';
 
     this.applySeason();
-    this.updateDetail(lv, c);
     this.syncSites();
+    this.updateDetail(lv, c);
+    this.updateSignals(t);
     for (const s of this.sites.values()) s.model.anim?.(t);
     if (this.pulseRing?.parent) { const q = (t % 1.6) / 1.6; this.pulseRing.scale.setScalar(1 + q * 0.9); (this.pulseRing.userData.m as THREE.MeshBasicMaterial).opacity = 1 - q; }
 

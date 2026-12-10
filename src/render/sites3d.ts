@@ -2,9 +2,10 @@
 // Everything is built from simple shapes and painted textures; no art files. A job under construction is one model on a
 // timeline (see stage.ts): clearing, utilities, slab, structure by type, skin, sitework, finished.
 import * as THREE from 'three';
-import type { Deal, Parcel } from '../engine/types';
+import type { Deal, DealType, Parcel } from '../engine/types';
+import { DEPTH_OUT } from './fade';
 import { hash } from './layout';
-import { Stage } from './stage';
+import { Stage, type Slot } from './stage';
 
 const UNIT = new THREE.BoxGeometry(1, 1, 1);
 const PLANE = new THREE.PlaneGeometry(1, 1).rotateX(-Math.PI / 2);
@@ -121,8 +122,8 @@ const ease = (k: number) => k * k * (3 - 2 * k), span = (p: number, a: number, b
 const ping = (u: number) => { const v = ((u % 2) + 2) % 2; return v < 1 ? v : 2 - v; }, back = (u: number) => ((u % 2) + 2) % 2 >= 1;
 const short2 = (s: string) => s.split(' ').slice(0, 2).join(' ').toUpperCase();
 
-export interface SiteOpts { /** the player's firm, for the monument sign */ firm?: string; /** Low quality: skip machines, dust and crews */ lite?: boolean; /** today, to know whether a project has just opened */ day?: number }
-export interface SiteModel { group: THREE.Group; anim?: (t: number) => void; /** set how far along the job is, 0 to 1; only present while it is being built */ setProgress?: (p: number) => void }
+export interface SiteOpts { /** the player's firm, for the monument sign */ firm?: string; /** Low quality: skip machines, dust and crews */ lite?: boolean; /** today, to know whether a project has just opened */ day?: number; /** a rival firm's project on this site: what it is, how far along, how full */ rival?: { type: DealType; prog: number; leased: number; firm?: string } | null; /** given when kit models can stand in for a finished building: returns the far-view copy of a material */ swap?: (m: THREE.Material) => THREE.Material }
+export interface SiteModel { group: THREE.Group; /** buildings a kit model can replace up close, in site coordinates */ slots?: Slot[]; anim?: (t: number) => void; /** set how far along the job is, 0 to 1; only present while it is being built */ setProgress?: (p: number) => void }
 
 /** Days after completion that the ribbon stays up. */
 const RIBBON_DAYS = 30;
@@ -371,6 +372,7 @@ function spec(S: Stage, g: THREE.Group, w: number, h: number, design: { coverage
   crane(S, g, Math.min(w - m - 0.1, bx + bw / 2 + 0.07), south + 0.09, seed, 0.25, 0.82, 0.26, (p, pt) => { if (p < L0 || p > 0.72) return false; const s = spots[Math.min(N - 1, Math.floor((p - L0) / step))]; pt.x = s[0]; pt.z = s[1]; return p < L1 + 0.02; });
 
   // paint, dock doors and roofing: the finished shell
+  S.zone = true; S.slots.push({ kind: 'ware', x: bx, z: bz, w: bw, h: bh, d: bd, r: 0 });
   const side = (rep: number) => texMat(t.wall, rep, 1), roof = texMat(t.roof, Math.round(bw * 6), Math.round(bd * 6));
   S.mesh(box(g, bw, bh, bd, bx, y0, bz, [side(Math.round(bd * 12)), side(Math.round(bd * 12)), roof, roof, texMat(t.dock, docks, 1), side(Math.round(bw * 12))]), SKIN);
   S.box(bx, y0 + bh * 0.8, bz, bw + 0.004, 0.008, bd + 0.004, accent, SKIN, 0.84, 'wipeX'); // color band
@@ -383,6 +385,7 @@ function spec(S: Stage, g: THREE.Group, w: number, h: number, design: { coverage
   const gl = litGlass(3, 2, '#ffffff', 1, S.live ? 0 : leased);
   S.mesh(box(g, 0.07, bh * 0.62, 0.09, bx + bw / 2 + 0.02, y0, bz + bd / 2 - 0.06, gl), SKIN, 0.86, 'rise', { maps: [gl.map!, gl.emissiveMap!] });
   S.box(bx + bw / 2 + 0.03, y0 + bh * 0.3, bz + bd / 2, 0.085, 0.004, 0.05, accent, 0.86);
+  S.zone = false;
 
   // sitework: truck court, trailer stalls, car lot, landscaping
   const cm = texMat(t.paved, w * 4, 2), lm = texMat(t.asphalt, Math.max(1, Math.round(lotW * 8)), 1);
@@ -444,6 +447,9 @@ function commercial(S: Stage, g: THREE.Group, w: number, h: number, type: 'retai
 
   let top = { x: v0[0], z: v0[1] }; // where the crane is working
   vols.forEach(([x, z, bw, bd, bh], i) => {
+    S.zone = !(type === 'office' && i); // the parking deck stays as it is
+    if (type === 'retail') { const n = i ? 1 : Math.max(2, Math.round(bw / 0.1)); for (let b = 0; b < n; b++) S.slots.push({ kind: 'shop', x: x - bw / 2 + (b + 0.5) * (bw / n), z, w: bw / n, h: bh, d: bd, r: 0 }); }
+    else if (S.zone) S.slots.push({ kind: type === 'office' ? 'tower' : 'mid', x, z, w: bw, h: bh, d: bd, r: 0 });
     if (type === 'retail') {
       // steel columns and joists, block walls up around them, then storefront glass a bay at a time
       const nx = Math.max(2, Math.round(bw / 0.085)), wall = mat(i ? '#d9cdb8' : '#e6ddca');
@@ -499,6 +505,7 @@ function commercial(S: Stage, g: THREE.Group, w: number, h: number, type: 'retai
       }
       if (i === 0) top = { x, z };
     }
+    S.zone = false;
   });
   crane(S, g, Math.min(w - m - 0.08, v0[0] + v0[2] / 2 + 0.07), Math.min(h - m - 0.12, v0[1] + v0[3] / 2 + 0.1), seed, 0.25, 0.84, type === 'office' ? 0.36 : 0.26, (p, pt) => { pt.x = top.x + Math.sin(p * 90) * v0[2] * 0.3; pt.z = top.z; return p < 0.8; });
 
@@ -584,12 +591,25 @@ export function buildSite(p: Parcel, d: Deal | undefined, o: SiteOpts = {}): Sit
   g.position.set(p.tile.x, 0, p.tile.y);
   const seed = p.tile.x * 131 + p.tile.y * 17, short = p.name.replace(/ \(.*\)/, ''), anims: ((time: number) => void)[] = [];
   const done = (S: Stage): SiteModel => {
-    S.attach(g, MATS(), GEOMS);
+    const mats: ReturnType<typeof MATS> & { sbox?: THREE.Material; sglow?: THREE.Material } = MATS();
+    if (S.swapping && o.swap) { const sw = o.swap; mats.sbox = sw(mats.box); mats.sglow = sw(GLOW); for (const m of S.swapMeshes) m.material = Array.isArray(m.material) ? m.material.map(sw) : sw(m.material); }
+    S.attach(g, mats, GEOMS);
+    if (S.swapping && o.swap) for (const m of [S.swapped('sbox'), ...S.swapMeshes]) if (m) m.customDepthMaterial = DEPTH_OUT; // and they stop casting shadows where a kit building has taken over
     if (S.moving) anims.push((time) => S.anim(time));
-    return { group: g, anim: anims.length ? (time) => { for (const a of anims) a(time); } : undefined, setProgress: S.live ? (q) => S.set(q) : undefined };
+    return { group: g, slots: S.swapping && S.slots.length ? S.slots : undefined, anim: anims.length ? (time) => { for (const a of anims) a(time); } : undefined, setProgress: S.live ? (q) => S.set(q) : undefined };
   };
 
-  if (p.status === 'rival') { const S = new Stage(false, lite); spec(S, g, w, h, { coverage: 0.35, clear: 32, extras: false }, 1, seed, '#4f6f8a', []); return done(S); }
+  if (p.status === 'rival') {
+    // a rival firm's project: the same buildings the player would put up, in the rival's colours, going up on their schedule
+    const rv = o.rival ?? { type: 'spec' as DealType, prog: 1, leased: 1 }, live = rv.prog < 1, S = new Stage(live, lite), RIVAL = '#4f6f8a';
+    S.swapping = !live && !!o.swap;
+    const who = rv.leased >= 0.999 ? ['Fully leased'] : [], owner = rv.firm ?? ''; // their name is on the monument sign, not yours
+    if (rv.type === 'ios') yard(S, g, w, h, { ios: { surface: 'stabilized', security: 'basic' } }, rv.leased, who, seed, short, owner);
+    else if (rv.type === 'spec') spec(S, g, w, h, { coverage: 0.35, clear: 32, extras: false }, rv.leased, seed, RIVAL, who, short, owner);
+    else commercial(S, g, w, h, rv.type, false, rv.leased, seed, RIVAL, who, short, owner);
+    if (live && !lite) anims.push(people(g, Math.round(5 * w), 0.08, 0.08, w - 0.08, h - 0.1, seed, HIVIS, true));
+    return done(S);
+  }
 
   const pre = !d || ['dd', 'entitlement', 'predev'].includes(d.phase);
   if (pre && p.existing) {

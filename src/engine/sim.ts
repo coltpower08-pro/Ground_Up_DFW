@@ -72,6 +72,8 @@ export function migrate(g: Game): Game {
   // facts that come from the map itself (road access, what the location suits, what unsold land is worth) follow the current map
   for (const p of g.parcels) { const f = all.find((x) => x.id === p.id); if (f) { p.access = f.access; p.fit = f.fit; if (!p.existing && p.status === 'available') p.askPsf = f.askPsf; } }
   if (fresh.length) { g.parcels.push(...fresh); initExisting(g, (p) => fresh.includes(p)); }
+  // Build 10 phase 3: a site a rival holds remembers what was built on it, so the map can draw the right project
+  for (const p of g.parcels) if (p.status === 'rival' && !p.rivalType) p.rivalType = g.rivals.find((r) => r.id === p.rivalId)?.active.find((x) => x.parcelId === p.id)?.type ?? p.fit?.[0] ?? 'spec';
   return g;
 }
 
@@ -259,7 +261,7 @@ export function makeOffer(g: Game, parcelId: string, type: DealType, price: numb
   const other = circling(g, parcelId);
   if (other) { other.eye = null; g.contested = g.contested ?? { won: 0, lost: 0 }; g.contested.won++; news(g, `You tied up ${p.name.replace(/ \(.*\)/, '')} before ${other.name} could move on it.`, 'good'); }
   unlock(g, 'loi', 'earnest', 'dd', 'floodplain', 'frontage', 'interchange', 'hbu', 'residual', 'hurdle', 'vacancy', 'absorption');
-  unlock(g, ...(type === 'retail' ? ['traffic', 'rooftops', 'anchor', 'hardcorner'] : type === 'office' ? ['officejobs', 'classa'] : type === 'mf' ? ['renters', 'schools'] : ['laborpool']));
+  unlock(g, ...(type === 'retail' ? ['traffic', 'rooftops', 'anchor', 'hardcorner', 'stripcenter', 'padsite'] : type === 'office' ? ['officejobs', 'classa'] : type === 'mf' ? ['renters', 'schools'] : ['laborpool']));
   bumpRep(g, 'brokers', 1); touch(g, brokerFor(g, p));
   return ok(`Offer accepted at ${$(price)}. You have 60 days of due diligence.`);
 }
