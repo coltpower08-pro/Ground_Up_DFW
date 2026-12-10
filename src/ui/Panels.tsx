@@ -1,6 +1,7 @@
 // Left-rail panels: Deals, Rolodex, Capital, Portfolio, Market, Almanac.
 import { scoreGame } from '../engine/score';
-import { CONTESTED_POINTS, league, rankBonusPct } from '../engine/rivals';
+import { CONTESTED_POINTS, courting, league, rankBonusPct } from '../engine/rivals';
+import { SOCIAL_CAP, baselineOf, graceDays, isCooling, isLoyal, monthsQuiet, recentDeals, shortName, socialCap, trendOf } from '../engine/relations';
 import { TYPE_SHORT } from '../engine/params';
 import { ACHIEVEMENTS } from '../content/achievements';
 import { useState } from 'react';
@@ -77,25 +78,54 @@ const ROLE_TITLE: Record<Npc['role'], string> = { broker: 'Brokers', tenantrep: 
 
 function Rolodex({ g }: { g: Game }) {
   const act = useUI((s) => s.act);
+  const [open, setOpen] = useState<string | null>(null);
   const groups = ['Brokers', 'Investors', 'Lenders', 'City hall', 'Contractors'];
+  const spoke = (n: Npc) => { const m = monthsQuiet(g, n); return m <= 0 ? 'this month' : m === 1 ? 'last month' : `${m} months ago`; };
   return (
     <>
       <div className="flex items-center justify-between rounded-xl border border-line bg-white/60 p-3">
         <div><div className="font-semibold">Attention this month</div><div className="text-[12.5px] text-ink2">Coffee costs 1 and $150. A dinner or a day at the lease costs 2 and $1,500. Refills on the 1st.</div></div>
         <div className="flex gap-1 pl-3">{[0, 1, 2, 3].map((i) => <i key={i} className={`h-3.5 w-3.5 rounded-full ${i < g.attention ? 'bg-accent' : 'bg-black/15'}`} />)}</div>
       </div>
+      <p className="mt-2 text-[12.5px] text-ink2"><Term k="reldecay">Relationships move.</Term> Anyone you have not spoken to in six months cools toward neutral; close contacts (70+) cool after two. Coffee takes a relationship to {SOCIAL_CAP} at most. Past that it takes <Term k="loyal">deals together</Term>, and <Term k="passedover">passing someone over</Term> costs you.</p>
       {groups.map((grp) => (
         <Section key={grp} title={grp}>
-          <div className="space-y-2">{g.npcs.filter((n) => ROLE_TITLE[n.role] === grp).map((n) => (
-            <div key={n.id} className="rounded-xl border border-line bg-white/60 p-3">
-              <div className="flex items-baseline justify-between gap-2"><span className="font-semibold">{n.name}</span><span className="text-right text-[12px] text-ink2">{n.org}</span></div>
-              <p className="mt-0.5 text-[12.5px] text-ink2">{n.blurb}</p>
-              <div className="mt-2 flex items-center gap-2.5">
-                <div className="flex-1"><Bar value={n.rel / 100} tone="sage" thin /></div><span className="num w-7 text-right text-[12.5px] font-semibold">{Math.round(n.rel)}</span>
-                <Btn small disabled={g.attention < 1} onClick={() => act((gg) => S.network(gg, n.id, 'coffee'))}>Coffee</Btn>
-                <Btn small disabled={g.attention < 2} onClick={() => act((gg) => S.network(gg, n.id, 'outing'))}>Outing</Btn>
+          <div className="space-y-2">{g.npcs.filter((n) => ROLE_TITLE[n.role] === grp && (!n.proOnly || g.difficulty === 'pro')).map((n) => {
+            const tr = trendOf(g, n), cool = isCooling(g, n), loyal = isLoyal(g, n), cap = socialCap(n), capped = n.rel >= cap - 0.5, passes = Math.max(0, -(n.streak ?? 0));
+            const rival = n.courted ? g.rivals?.find((r) => r.id === n.courted!.by)?.name ?? 'a rival' : '';
+            const log = n.log ?? [], isOpen = open === n.id;
+            return (
+              <div key={n.id} data-npc={n.id} className={`rounded-xl border p-3 ${n.courted ? 'border-bad/50 bg-bad/5' : 'border-line bg-white/60'}`}>
+                <div className="flex items-baseline justify-between gap-2"><span className="font-semibold">{n.name}</span><span className="text-right text-[12px] text-ink2">{n.org}</span></div>
+                {(loyal || cool || n.courted || passes > 0) && (
+                  <div className="mt-1 flex flex-wrap gap-1">
+                    {loyal && <Chip tone="good"><Term k="loyal">Loyal partner</Term></Chip>}
+                    {n.courted && <Chip tone="bad"><Term k="courted">{n.courted.lost ? `Lost to ${rival}` : `Being courted by ${rival}`}</Term></Chip>}
+                    {cool && <Chip tone="warn"><Term k="reldecay">Cooling</Term></Chip>}
+                    {passes > 0 && <Chip><Term k="passedover">Passed over {passes === 1 ? 'last time' : `${passes} times running`}</Term></Chip>}
+                  </div>
+                )}
+                <p className="mt-1 text-[12.5px] text-ink2">{n.blurb}</p>
+                <div className="mt-2 flex items-center gap-2.5">
+                  <div className="relative flex-1"><Bar value={n.rel / 100} tone={n.courted?.lost ? 'bad' : 'sage'} thin /><i className="absolute top-[-2px] h-[9px] w-px bg-ink/45" style={{ left: `${baselineOf(n)}%` }} title={`Neutral for this contact: ${baselineOf(n)}`} /></div>
+                  <span className="num w-7 text-right text-[12.5px] font-semibold">{Math.round(n.rel)}</span>
+                  <span className={`num w-4 text-center text-[12px] ${tr >= 1 ? 'text-good' : tr <= -1 ? 'text-bad' : 'text-ink2'}`} title={`${tr >= 0 ? '+' : ''}${Math.round(tr)} over the last three months`} aria-label={tr >= 1 ? 'Rising' : tr <= -1 ? 'Falling' : 'Steady'}>{tr >= 1 ? '▲' : tr <= -1 ? '▼' : '–'}</span>
+                  <Btn small disabled={g.attention < 1} onClick={() => act((gg) => S.network(gg, n.id, 'coffee'))}>Coffee</Btn>
+                  <Btn small disabled={g.attention < 2} onClick={() => act((gg) => S.network(gg, n.id, 'outing'))}>Outing</Btn>
+                </div>
+                <div className="mt-1.5 flex items-baseline justify-between gap-2 text-[12px] text-ink2">
+                  <span>Last spoke: <span className={cool ? 'font-semibold text-bad' : ''}>{spoke(n)}</span>{!cool && n.rel > baselineOf(n) ? ` · cools after ${Math.round(graceDays(n) / 30)} quiet months` : ''}{recentDeals(g, n) > 0 ? ` · ${recentDeals(g, n)} deal${recentDeals(g, n) === 1 ? '' : 's'} in 3 yrs` : ''}</span>
+                  {log.length > 0 && <button type="button" aria-expanded={isOpen} onClick={() => setOpen(isOpen ? null : n.id)} className="shrink-0 underline decoration-dotted underline-offset-2 hover:text-ink">Why it changed {isOpen ? '▾' : '▸'}</button>}
+                </div>
+                {capped && n.rel < 100 && <p className="mt-1 text-[12px] text-ink2">{cap < SOCIAL_CAP ? `Coffee will not lift ${shortName(n)} past ${cap} while you keep passing them over. Give them the next one.` : `Coffee has done what it can. Past ${SOCIAL_CAP} it takes deals together.`}</p>}
+                {isOpen && (
+                  <ul className="mt-1.5 space-y-0.5 border-t border-line pt-1.5 text-[12px]">{log.map((l, i) => (
+                    <li key={i} className="grid grid-cols-[34px_1fr_auto] gap-1.5"><span className={`num font-semibold ${l.delta >= 0 ? 'text-good' : 'text-bad'}`}>{l.delta >= 0 ? '+' : '−'}{Math.abs(l.delta) < 0.95 ? Math.abs(l.delta).toFixed(1) : Math.round(Math.abs(l.delta))}</span><span>{l.why}</span><span className="num text-ink2">{dateStr(l.day)}</span></li>))}
+                  </ul>
+                )}
               </div>
-            </div>))}
+            );
+          })}
           </div>
         </Section>
       ))}
@@ -198,6 +228,7 @@ function Market({ g }: { g: Game }) {
   const unit = t === 'ios' ? 'per acre, monthly' : t === 'mf' ? 'net income per SF, yearly' : t === 'spec' ? 'per SF, yearly NNN' : 'net per SF, yearly';
   const hist = g.marketHistory.map((x) => (t === 'ios' ? x.iosRent : t === 'spec' ? x.indRent : x[t] ?? 1));
   const vac = m.vac[t], tight = vac < BASE_VAC[t] * 0.85 ? 'Tight' : vac > BASE_VAC[t] * 1.2 ? 'Soft' : 'Normal';
+  const shown = new Set(S.visibleParcels(g).map((p) => p.id));
   return (
     <>
       <div className="eyebrow">Dallas-Fort Worth, by property type</div>
@@ -228,7 +259,7 @@ function Market({ g }: { g: Game }) {
       <Section title={`Districts: ${MKT_TABS.find((o) => o.value === t)!.label.toLowerCase()}`}>
         <p className="mb-2 text-[12.5px] text-ink2">Each district prices off the metro average for this property type. Sorted by rent, highest first. Tap one to fly there.</p>
         <div className="space-y-1.5">{Object.values(DISTRICTS).sort((a, b) => b.rent[t] - a.rent[t]).map((d) => {
-          const open = g.parcels.filter((p) => p.district === d.id && p.status === 'available' && !p.existing && (p.fit ?? []).includes(t) && (!p.offMarket || g.npcs.find((n) => n.id === 'dusty')!.rel >= 60)).length;
+          const open = g.parcels.filter((p) => p.district === d.id && p.status === 'available' && !p.existing && (p.fit ?? []).includes(t) && shown.has(p.id)).length;
           const [x, y] = ll(d.at[0], d.at[1]), dm = d.demand[t];
           return (
             <button key={d.id} type="button" onClick={() => focusOn(x, y, 0.75)} className="w-full rounded-xl border border-line bg-white/60 p-2.5 text-left hover:bg-white">
@@ -292,6 +323,17 @@ function Rivals({ g }: { g: Game }) {
         <Row label="Sites lost while negotiating" value={c.lost} />
         <p className="mt-1 text-[12.5px] text-ink2">You win one by putting a site under contract while a rival is circling it, or by signing a tenant while a rival has competing space nearby. Each is worth {CONTESTED_POINTS} points.</p>
       </Section>
+      {courting(g).length > 0 && (
+        <Section title={<Term k="courted">Rivals working your contacts</Term>}>
+          <div className="space-y-1.5">{courting(g).map(({ n, rival, lost, since }) => (
+            <button key={n.id} type="button" onClick={() => set({ panel: 'rolodex' })} className={`w-full rounded-xl border p-2.5 text-left text-[13px] hover:bg-white ${lost ? 'border-bad/50 bg-bad/5' : 'border-line bg-white/60'}`}>
+              <span className="font-semibold">{n.name}</span> <span className="text-ink2">· {lost
+                ? `${rival?.name ?? 'A rival'} has won ${shortName(n)} over. ${n.role === 'broker' ? 'They see the pocket listings first.' : 'Your rate there is 25 basis points higher.'} Rebuild the relationship to 50 to end it (now ${Math.round(n.rel)}).`
+                : `${rival?.name ?? 'A rival'} has been taking ${shortName(n)} to lunch for ${Math.max(1, Math.round((g.day - since) / 30))} month${Math.round((g.day - since) / 30) > 1 ? 's' : ''}. Get in touch within about two months or they are gone.`}</span>
+            </button>))}
+          </div>
+        </Section>
+      )}
       <Section title="Sites rivals are circling">
         {eyes.length === 0 && <p className="text-[13px] text-ink2">Nobody is circling a listed site right now.</p>}
         <div className="space-y-1.5">{eyes.map(({ r, p }) => (

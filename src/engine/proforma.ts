@@ -5,6 +5,7 @@ import { COMMON, IOS, MF_FULL, PRODUCTS, RENO, SF_PER_ACRE, SPEC, TERMS, type Pr
 import { districtCost } from '../content/sitedata';
 import { DISTRICTS, siteDataOf } from '../content/world';
 import { capFor, leaseUpBase, leaseUpFor } from './market';
+import { gcCostFactor, lenderFeeAdj, lenderLtcAdj, lenderRateAdj } from './relations';
 import type { Budget, Deal, DealType, EquityAcct, Game, Grade, Npc, Parcel, Proforma } from './types';
 
 export const getParcel = (g: Game, id: string): Parcel => g.parcels.find((p) => p.id === id)!;
@@ -50,9 +51,10 @@ export { entitlementKind } from './zoning';
 export function eligibleLenders(g: Game): Npc[] {
   return g.npcs.filter((n) => n.role === 'lender' && (!n.proOnly || g.difficulty === 'pro') && (n.id !== 'trinityregional' || n.rel >= 35 || g.trackRecord >= 1) && (n.id !== 'lifeco' || g.trackRecord >= 3));
 }
-const lenderLtc = (n: Npc) => (n.ltc ?? 0.6) + ((n.id === 'trinityregional' && n.rel >= 50) || (n.id === 'crosstimbers' && n.rel >= 60) ? 0.05 : 0);
+/** Share of cost a lender will fund: the base, 5% more once the relationship earns it, and 5% more again for a strong loyal partner. */
+export const lenderLtc = (g: Game, n: Npc) => (n.ltc ?? 0.6) + ((n.id === 'trinityregional' && n.rel >= 50) || (n.id === 'crosstimbers' && n.rel >= 60) ? 0.05 : 0) + lenderLtcAdj(g, n);
 /** Rookie: each lender's fixed rate. Pro: floating, base rate plus the lender's spread. */
-export const lenderRate = (g: Game, n: Npc) => (g.difficulty === 'pro' ? g.market.baseRate + (n.spread ?? 0.035) : n.rate ?? 0.08);
+export const lenderRate = (g: Game, n: Npc) => (g.difficulty === 'pro' ? g.market.baseRate + (n.spread ?? 0.035) : n.rate ?? 0.08) + lenderRateAdj(g, n);
 
 /** The spread over the market cap rate a development needs to earn a C. Riskier types need more. */
 export const HURDLE: Record<DealType, number> = { ios: 0.0075, spec: 0.0075, mf: 0.0075, retail: 0.011, office: 0.016 };
@@ -126,7 +128,7 @@ export function computeProforma(g: Game, d: Deal): Proforma {
   const usable = usableAcres(p, d);
   const usableSf = usable * SF_PER_ACRE;
   const gc = d.gcId ? getNpc(g, d.gcId) : null;
-  const gcFactor = gc?.costFactor ?? 1;
+  const gcFactor = gc ? gcCostFactor(g, gc) : 1;
   const ci = g.market.costIndex;
   const cleanup = d.known.env ? COMMON.cleanup[p.hidden.env] : 0;
   const soilsBad = d.known.soils && p.hidden.soils === 'expansive';
@@ -187,13 +189,13 @@ export function computeProforma(g: Game, d: Deal): Proforma {
   // lenders charge less against a building that already earns its keep
   const stabDisc = d.acq && existingLeased(p) >= 0.9 ? 0.015 : 0;
   const lenderOptions = eligibleLenders(g).map((n) => {
-    const ltc = lenderLtc(n), rate = lenderRate(g, n) - stabDisc, fee = n.fee ?? COMMON.loanFeePct;
+    const ltc = lenderLtc(g, n), rate = lenderRate(g, n) - stabDisc, fee = Math.max(0.0025, (n.fee ?? COMMON.loanFeePct) + lenderFeeAdj(g, n));
     const r = sizeConstructionLoan({ subtotal, ltc, rate, feePct: fee, avgOutstandingYears: years, maxLoan: n.maxLoan ?? 0, value, maxLtv: n.proOnly ? 0.78 : COMMON.maxLtv });
     return { id: n.id, loan: r.loan, financing: r.financing, total: r.total, rate, ltc, fee };
   });
-  // Rookie: the bank lending the most wins (lowest rate breaks ties). Pro: the player's pick, if still eligible.
+  // The player's pick, if still eligible. Otherwise the bank lending the most (lowest rate breaks ties).
   const auto = [...lenderOptions].filter((o) => !getNpc(g, o.id).proOnly).sort((a, b) => (Math.abs(b.loan - a.loan) > 1 ? b.loan - a.loan : a.rate - b.rate))[0];
-  const chosen = (g.difficulty === 'pro' && lenderOptions.find((o) => o.id === d.lenderChoice)) || auto;
+  const chosen = lenderOptions.find((o) => o.id === d.lenderChoice) || auto;
   const best = chosen ?? { id: null, loan: 0, financing: 0, total: subtotal, rate: 0, ltc: 0, fee: 0 };
 
   const total = best.total, loan = best.loan, equity = total - loan;
@@ -218,6 +220,16 @@ export function computeProforma(g: Game, d: Deal): Proforma {
     leaseUp, holdMonths,
     lenderId: best.id, rate: best.rate, ltc: best.ltc, fee: best.fee, lenderOptions, ...ret, score,
   };
+}
+
+/**
+ * Lenders who put a real quote on the table and were not picked. A bank whose loan would cover less than 60% of the
+ * winning loan was never in the running, so it has nothing to be sore about.
+ */
+export function passedLenders(g: Game, pf: Pick<Proforma, 'lenderId' | 'lenderOptions'>): Npc[] {
+  const win = pf.lenderOptions.find((o) => o.id === pf.lenderId);
+  if (!win) return [];
+  return pf.lenderOptions.filter((o) => o.id !== win.id && o.loan >= win.loan * 0.6).map((o) => getNpc(g, o.id));
 }
 
 /** Investor IRR if the exit cap rate or the construction cost misses the plan. Rows: cost overrun. Columns: cap-rate change. */

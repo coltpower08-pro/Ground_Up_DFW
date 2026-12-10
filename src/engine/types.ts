@@ -71,6 +71,19 @@ export interface Npc {
   costFactor?: number;
   delayRisk?: number;
   monthsDelta?: number;
+  // ----- the relationship itself (Build 10). The id is the firm's seat; the person in it can change. -----
+  /** Day you last had real contact: a coffee, a deal together, a loan closing, a distribution, a lease. */
+  lastTouch?: number;
+  /** The neutral level a neglected relationship drifts back to. */
+  baseline?: number;
+  /** Positive: chosen this many times in a row. Negative: passed over this many times in a row. */
+  streak?: number;
+  /** The last few changes and why, newest first. */
+  log?: { day: number; delta: number; why: string }[];
+  /** Days this partner was used on one of your deals. Two in the last three years makes a loyal partner. */
+  used?: number[];
+  /** A rival firm working on this contact: a warning first, then lost to them until you repair it. */
+  courted?: { by: string; since: number; lost: boolean } | null;
 }
 
 export interface IosDesign { surface: 'gravel' | 'stabilized' | 'paved'; security: 'basic' | 'premium' }
@@ -165,6 +178,14 @@ export interface Deal {
   phase: Phase;
   /** Set once this property has won a tenant away from a rival's competing space. */
   beatRival?: boolean;
+  /** Investors who said yes to this deal at some point. Any who are not in at closing were passed over. */
+  committed?: string[];
+  /** The tenant rep given the first call on this space, if the player picked one. */
+  repId?: string | null;
+  /** The land broker handling the sale listing. */
+  saleBroker?: string | null;
+  /** Day an investor last heard that a capital call went on the credit line. */
+  shortDay?: number;
   startDay: number;
   price: number;
   earnest: number;
@@ -243,6 +264,9 @@ export interface Market {
 export interface Game {
   rivals?: Rival[];
   rivalRng?: number;
+  /** The day someone in the Rolodex next changes firms, and how many have moved so far. */
+  nextMove?: number;
+  moves?: number;
   /** Head-to-head record against rivals: sites and tenants won, sites lost. */
   contested?: { won: number; lost: number };
   version: number;

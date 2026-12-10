@@ -4,6 +4,7 @@
 import { DISTRICTS } from '../content/world';
 import { leaseUpBase, rentIndex, typeCap } from './market';
 import { CYCLE, PRODUCTS, SPEC, TYPE_SHORT } from './params';
+import { NEGLECT_DAYS, brokerFor, shortName } from './relations';
 import type { DealType, Game, Parcel, Rival, RivalDeal } from './types';
 
 export const RIVAL_FIRMS: Omit<Rival, 'worth' | 'done' | 'won' | 'active' | 'eye' | 'hist' | 'best'>[] = [
@@ -90,7 +91,9 @@ export function stepRivals(g: Game, hooks: RivalHooks, quiet = false) {
       const taken = new Set(g.rivals.map((x) => x.eye?.parcelId));
       const options: { p: Parcel; t: DealType }[] = [];
       for (const p of g.parcels) {
-        if (p.status !== 'available' || p.existing || p.offMarket || PROTECTED.includes(p.id) || taken.has(p.id)) continue;
+        if (p.status !== 'available' || p.existing || PROTECTED.includes(p.id) || taken.has(p.id)) continue;
+        // pocket listings stay out of reach unless this firm has won over the land broker who holds them
+        if (p.offMarket) { const c = brokerFor(g, p).courted; if (!c?.lost || c.by !== r.id) continue; }
         const t = r.focus.find((f) => p.fit?.includes(f));
         if (!t) continue;
         const uw = hooks.underwrite(g, p, t);
@@ -111,7 +114,30 @@ export function stepRivals(g: Game, hooks: RivalHooks, quiet = false) {
     r.active.push({ name: `${t === 'ios' ? 'a yard' : t === 'spec' ? 'a warehouse' : t === 'retail' ? 'a shopping center' : t === 'mf' ? 'an apartment community' : 'an office building'} in ${d.name.split(' / ')[0]}`, type: t, district: d.id, cost: size, value: size * (1 + margin), level: priceLevel(g, t), stage: 'build', left: buildMonths(t) });
   }
   if (m % 12 === 0) for (const r of g.rivals) { r.hist.push(Math.round(r.worth)); if (r.hist.length > 40) r.hist.shift(); }
+  if (!quiet) poach(g, hooks);
 }
+
+/** A contact you once knew and have let go quiet is someone a rival can win over. */
+export const poachable = (g: Game, n: Game['npcs'][number]) => (n.role === 'broker' || n.role === 'lender') && (!n.proOnly || g.difficulty === 'pro') && !n.courted
+  && n.rel < 40 && g.day - (n.lastTouch ?? g.day) >= NEGLECT_DAYS && ((n.log?.length ?? 0) > 0 || (n.used?.length ?? 0) > 0);
+/** Rivals court your neglected contacts: a warning first, then about two months later the contact is theirs until you repair it. */
+function poach(g: Game, hooks: RivalHooks) {
+  for (const n of g.npcs) {
+    const c = n.courted;
+    if (!c || c.lost || g.day - c.since < 60) continue;
+    c.lost = true;
+    const who = g.rivals!.find((r) => r.id === c.by)?.name ?? 'A rival firm';
+    hooks.news(g, n.role === 'broker' ? `${who} now gets ${shortName(n)}'s pocket listings before you do. Rebuild the relationship to 50 to win them back.` : `${n.org} now quotes ${who} first. Your rate there is 25 basis points higher until the relationship is back to 50.`, 'bad');
+  }
+  if (g.npcs.filter((n) => n.courted).length >= 2) return;
+  const open = g.npcs.filter((n) => poachable(g, n));
+  if (!open.length || rr(g) > 0.3) return; // the dice are only rolled when there is someone to court
+  const n = pickOne(g, open), r = pickOne(g, g.rivals!);
+  n.courted = { by: r.id, since: g.day, lost: false };
+  hooks.news(g, `${r.name} has been taking ${shortName(n)} to lunch. Get in touch before they get comfortable.`, 'bad');
+}
+/** Who rivals are working on, for the Competitors panel. */
+export const courting = (g: Game) => g.npcs.filter((n) => n.courted).map((n) => ({ n, rival: g.rivals?.find((r) => r.id === n.courted!.by), lost: n.courted!.lost, since: n.courted!.since }));
 
 /** Rivals whose finished space is hunting the same tenants as a property of this type in this district. */
 export const competingFor = (g: Game, type: DealType, district: string): Rival[] => (g.rivals ?? []).filter((r) => r.active.some((d) => d.stage === 'lease' && d.type === type && d.district === district));

@@ -50,7 +50,7 @@ function Title() {
         </ul>
         <div className="mt-5"><div className="eyebrow mb-1">Difficulty</div>
           <Seg value={mode} onChange={setMode} options={[
-            { value: 'rookie', label: 'Rookie', sub: 'Steady market, simple profit split, lender picked for you' },
+            { value: 'rookie', label: 'Rookie', sub: 'Steady market, simple profit split, fixed-rate loans' },
             { value: 'pro', label: 'Pro', sub: 'Market cycles, floating-rate term sheets, tiered waterfall' },
           ]} />
         </div>

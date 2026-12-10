@@ -1,5 +1,6 @@
 // A scripted player for balance tests. "skilled" picks well-graded sites it can afford and keeps several deals moving;
-// "passive" only ever does the two tutorial-sized yard deals it stumbles into, slowly.
+// "passive" only ever does the two tutorial-sized yard deals it stumbles into, slowly; "aloof" plays the skilled game
+// but never spends attention on a coffee, so every relationship is left to the deals themselves.
 import { ACRE_RANGE } from '../../src/engine/params';
 import { askPrice, computeProforma, usableAcres } from '../../src/engine/proforma';
 import * as S from '../../src/engine/sim';
@@ -59,7 +60,7 @@ function prospect(g: Game) {
   if (best) S.makeOffer(g, best.id, best.type, best.price);
 }
 
-export function botPlay(g: Game, years: number, mode: 'skilled' | 'passive' = 'skilled'): Game {
+export function botPlay(g: Game, years: number, mode: 'skilled' | 'passive' | 'aloof' = 'skilled'): Game {
   const end = years * 360;
   while (g.day < end && !g.over) {
     S.advanceDay(g); answer(g);
@@ -67,9 +68,17 @@ export function botPlay(g: Game, years: number, mode: 'skilled' | 'passive' = 's
     for (const d of live(g)) work(g, d);
     if (g.day % 10 === 0 && live(g).filter((d) => !d.budget).length < 2 && live(g).length < 3 + (g.staff.analyst ? 1 : 0)) prospect(g);
     if (g.day % 30 === 20) {
-      // spend what attention is left on the people who fund deals
-      const who = [...g.npcs.filter((n) => n.role === 'lp' || n.role === 'lender')].sort((a, b) => a.rel - b.rel);
-      for (const n of who) if (g.attention >= 2 && n.rel < 80) S.network(g, n.id, 'coffee');
+      // spend all of the month's attention on coffees: first anyone a rival is courting, then key partners who are
+      // cooling, then whoever among the people who fund, build and source deals is weakest
+      const key = g.npcs.filter((n) => n.role === 'lp' || n.role === 'lender' || n.role === 'broker' || n.id === 'cowtown').filter((n) => (!n.proOnly || g.difficulty === 'pro') && g.trackRecord >= (n.minDeals ?? 0));
+      const due = (n: (typeof key)[number]) => g.day - (n.lastTouch ?? 0) >= (n.rel >= 70 ? 30 : 150) && n.rel > (n.baseline ?? 30);
+      const room = (n: (typeof key)[number]) => n.rel < Math.max(n.baseline ?? 30, 70 - 10 * Math.max(0, -(n.streak ?? 0))) - 1;
+      const rank = (n: (typeof key)[number]) => (n.courted ? -200 : 0) + (due(n) ? -100 : 0) + n.rel;
+      if (mode === 'aloof') { /* never picks up the phone */ }
+      else for (let guard = 0; g.attention >= 1 && guard < 8; guard++) {
+        const n = [...key].filter((x) => room(x) || x.courted || due(x)).sort((a, b) => rank(a) - rank(b))[0];
+        if (!n || !S.network(g, n.id, 'coffee').ok) break;
+      }
       if (g.cash > 1.5e6 && !g.staff.pm) S.setStaff(g, 'pm', true);
       if (g.cash > 3e6 && !g.staff.analyst) S.setStaff(g, 'analyst', true);
     }

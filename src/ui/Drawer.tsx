@@ -6,8 +6,9 @@ import { capFor, districtRent, leaseUpBase, leaseUpFor, vacancyFor } from '../en
 import { ACRE_RANGE, ATTORNEY_FEE, ENT, IOS, MF_UNIT_SF, OUTREACH_COST, PERM, PRODUCTS, RENO, REPORTS, SPEC, TERMS, TYPE_SHORT } from '../engine/params';
 import { askPrice, computeProforma, dealTerms, entitlementKind, explainGrade, existingLeased, existingMarketNoi, getNpc, getParcel, sensitivity, usableAcres } from '../engine/proforma';
 import { circling, competingFor } from '../engine/rivals';
+import { BUMP_DAYS, brokerFor, gcCostFactor, isLoyal, landBrokers, lpMaxCheck, passCost, repFor, shortName, tenantReps, wouldBump } from '../engine/relations';
 import * as S from '../engine/sim';
-import type { Deal, DealType, Game, Parcel, Proforma, ReportId } from '../engine/types';
+import type { Deal, DealType, Game, Npc, Parcel, Proforma, ReportId } from '../engine/types';
 import { bps, dateStr, daysToWords, money, mult, pct } from './format';
 import { Advisor, Bar, Btn, Chip, GradeBadge, PHASE_LABEL, Row, Section, Seg, Term } from './kit';
 import { ResultSummary } from './Result';
@@ -391,7 +392,16 @@ function Step({ g, d, p, pf }: { g: Game; d: Deal; p: Parcel; pf: Proforma }) {
         {d.sale.stage === 'none' && (
           <>
             <p className="mb-2 text-[13px] text-ink2">Cash is paid out to you and your investors every quarter while you hold. Selling pays off the loan and runs everything left through the <Term k="waterfall">waterfall</Term>.</p>
-            <Btn kind="primary" full onClick={() => act((gg) => S.listForSale(gg, d.id))}>Take it to market</Btn>
+            <div className="mb-1 text-[13px] font-medium">Who gets the listing?</div>
+            <div className="space-y-1.5">{[...landBrokers(g)].sort((a) => (a.id === brokerFor(g, getParcel(g, d.parcelId)).id ? -1 : 1)).map((b, i) => {
+              const lift = S.listingLift(g, b) - 1, other = landBrokers(g).filter((o) => o.id !== b.id);
+              return (
+                <div key={b.id} className="rounded-xl border border-line bg-white/60 p-2.5">
+                  <div className="flex items-center justify-between gap-2"><span className="text-[13.5px] font-medium">{b.name}{isLoyal(g, b) && <span className="ml-1.5 align-middle"><Chip tone="good">Loyal partner</Chip></span>}</span><Btn small kind={i === 0 ? 'primary' : 'plain'} onClick={() => act((gg) => S.listForSale(gg, d.id, b.id))}>List with {shortName(b)}</Btn></div>
+                  <div className="num mt-0.5 text-[12px] text-ink2">{i === 0 ? 'Works this side of town' : 'Other side of town'} · relationship {Math.round(b.rel)} · bids about {lift >= 0 ? '+' : '−'}{(Math.abs(lift) * 100).toFixed(1)}%{other.map((o) => (passCost(o) > 0 ? ` · passing over ${shortName(o)} costs about ${passCost(o)}` : '')).join('')}</div>
+                </div>
+              );
+            })}</div>
           </>
         )}
         {d.sale.stage === 'none' && <Refi g={g} d={d} />}
@@ -439,6 +449,7 @@ function Refi({ g, d }: { g: Game; d: Deal }) {
         <Row label="Loan fee" value={money(-q.fee)} sub />
         <Row label="Cash out to the partners" value={<span className={q.proceeds < 0 ? 'text-bad' : ''}>{money(q.proceeds)}</span>} strong />
       </div>
+      {q.eligible && S.refiEarly(g, d) && d.loan && <p className="mt-1.5 text-[12.5px] text-ink2">Paying off {getNpc(g, d.loan.lenderId).org} inside two years costs about 3 points with {shortName(getNpc(g, d.loan.lenderId))}, and other lenders hear about it. After two years there is no hard feeling.</p>}
       <div className="mt-2"><Btn full disabled={!q.eligible || q.proceeds < 0} onClick={() => act((gg) => S.refinance(gg, d.id))}>{!q.eligible ? 'Available once rent is flowing' : q.proceeds < 0 ? 'Loan too small to refinance' : 'Refinance and keep the property'}</Btn></div>
     </div>
   );
@@ -454,6 +465,20 @@ function LeasingBlock({ g, d, note }: { g: Game; d: Deal; note: string }) {
       <Row label="Market rent today" value={`${money(mkt)}/yr (${unit})`} />
       {competingFor(g, d.type, getParcel(g, d.parcelId).district).length > 0 && <p className="my-1 rounded-lg bg-accent/10 px-2 py-1.5 text-[12.5px]">{competingFor(g, d.type, getParcel(g, d.parcelId).district).map((r) => r.name).join(' and ')} {competingFor(g, d.type, getParcel(g, d.parcelId).district).length > 1 ? 'have' : 'has'} competing space leasing in this district. Tenants have a choice, so prospects arrive more slowly.</p>}
       {d.type === 'mf' && <Row label="Occupancy" value={pct(d.occ, 0)} />}
+      {d.type !== 'mf' && (() => {
+        const cur = repFor(g, d), reps = tenantReps(g);
+        return (
+          <div className="my-1.5 rounded-xl border border-line bg-white/60 p-2.5 text-[12.5px]">
+            <div className="text-[13px] font-medium">Tenant rep</div>
+            {d.repId
+              ? <p className="text-ink2"><span className="font-medium text-ink">{cur.name}</span> has the first call on this space (relationship {Math.round(cur.rel)}).</p>
+              : <>
+                  <p className="text-ink2">{cur.name} handles this kind of tenant (relationship {Math.round(cur.rel)}). Give one rep the first call and their clients come sooner. The other is <Term k="passedover">passed over</Term>. One choice per property.</p>
+                  <div className="mt-1.5 flex flex-wrap gap-1.5">{reps.map((r) => <Btn key={r.id} small onClick={() => act((gg) => S.setRep(gg, d.id, r.id))} title={reps.filter((o) => o.id !== r.id).map((o) => `Passing over ${shortName(o)} costs about ${passCost(o)} points`).join('. ')}>First call to {shortName(r)} ({Math.round(r.rel)})</Btn>)}</div>
+                </>}
+          </div>
+        );
+      })()}
       <div className="mt-1.5 text-[13px] font-medium">Asking rent</div>
       <Seg value={d.askFactor} onChange={(v) => act((gg) => S.setAsk(gg, d.id, v))} options={[
         { value: 0.95, label: '5% under', sub: 'Leases fast' }, { value: 1, label: 'Market', sub: 'Normal pace' },
@@ -508,6 +533,16 @@ function Entitlement({ g, d, walk }: { g: Game; d: Deal; walk: React.ReactNode }
   );
 }
 
+/** What choosing this team costs with the people not chosen. */
+function PassNote({ items, what }: { items: { n: Npc; cost: number }[]; what: 'quote' | 'bid' | 'yes' }) {
+  const list = items.filter((c) => c.cost > 0);
+  return (
+    <p data-testid="pass-note" className="mt-1.5 rounded-lg bg-black/5 px-2 py-1.5 text-[12.5px] text-ink2">
+      <Term k="passedover">{what === 'yes' ? 'Left out' : 'Passed over'}</Term> at closing: {list.map((c, i) => <span key={c.n.id}>{i > 0 ? (i === list.length - 1 ? ' and ' : ', ') : ''}{i === 0 ? 'passing over ' : ''}<span className="font-medium text-ink">{shortName(c.n)}</span> costs about {Math.round(c.cost)} point{Math.round(c.cost) === 1 ? '' : 's'}</span>)}. {what === 'quote' ? 'They quoted this loan and will remember losing it.' : what === 'bid' ? 'They priced this job. Each time in a row costs a little more.' : 'They said yes to this deal and were then dropped.'}
+    </p>
+  );
+}
+
 function Predev({ g, d, p, walk }: { g: Game; d: Deal; p: Parcel; walk: React.ReactNode }) {
   const act = useUI((s) => s.act);
   const pf = computeProforma(g, d);
@@ -517,6 +552,7 @@ function Predev({ g, d, p, walk }: { g: Game; d: Deal; p: Parcel; walk: React.Re
   const lender = pf.lenderId ? getNpc(g, pf.lenderId) : null;
   const usable = usableAcres(p, d);
   const need = pf.budget.gpEquity - d.pursuit - d.earnest;
+  const costs = S.passCosts(g, d);
   return (
     <>
       <Section title={d.acq ? '1. Renovation plan' : '1. Design'}>
@@ -555,11 +591,15 @@ function Predev({ g, d, p, walk }: { g: Game; d: Deal; p: Parcel; walk: React.Re
         <div className="space-y-1.5">
           {g.npcs.filter((n) => n.role === 'gc').map((n) => (
             <button key={n.id} type="button" aria-pressed={d.gcId === n.id} onClick={() => act((gg) => S.setGc(gg, d.id, n.id))} className={`w-full rounded-xl border p-2.5 text-left ${d.gcId === n.id ? 'border-accent bg-accent/10 ring-1 ring-accent' : 'border-line bg-white/60 hover:bg-white'}`}>
-              <div className="flex items-baseline justify-between"><span className="text-[13.5px] font-medium">{n.name}</span><span className="num text-[12px] text-ink2">{n.costFactor! < 1 ? `${Math.round((1 - n.costFactor!) * 100)}% cheaper` : n.costFactor! > 1 ? `${Math.round((n.costFactor! - 1) * 100)}% more` : 'Market price'}</span></div>
+              {(() => { const f = gcCostFactor(g, n), pc = Math.round(Math.abs(f - 1) * 1000) / 10; return (
+                <div className="flex items-baseline justify-between gap-2"><span className="text-[13.5px] font-medium">{n.name}{isLoyal(g, n) && <span className="ml-1.5 align-middle"><Chip tone="good">Loyal partner</Chip></span>}</span><span className="num shrink-0 text-[12px] text-ink2" title={`List price ${n.costFactor! < 1 ? `${Math.round((1 - n.costFactor!) * 100)}% under` : n.costFactor! > 1 ? `${Math.round((n.costFactor! - 1) * 100)}% over` : 'at'} market. The bid moves about 3% either way with the relationship.`}>{pc < 0.25 ? 'Market price' : f < 1 ? `Bids ${pc}% under market` : `Bids ${pc}% over market`}</span></div>
+              ); })()}
               <div className="text-[12px] text-ink2">{n.blurb}</div>
+              <div className="num mt-0.5 text-[12px] text-ink2">Relationship {Math.round(n.rel)}{wouldBump(n) ? <span className="text-bad"> · under 25: they will start about {Math.round(BUMP_DAYS / 7)} weeks late</span> : ''}</div>
             </button>
           ))}
         </div>
+        {costs.gcs.some((c) => c.cost > 0) && <PassNote items={costs.gcs} what="bid" />}
       </Section>
 
       <Section title={<>3. <Term k="lpgp">Equity partner</Term></>} right={<span className="num text-[12px] text-ink2">Attention {g.attention}/4</span>}>
@@ -573,7 +613,7 @@ function Predev({ g, d, p, walk }: { g: Game; d: Deal; p: Parcel; walk: React.Re
                   {on ? <Chip tone="good">Committed</Chip> : locked ? <Chip>Needs {n.minDeals} deal{n.minDeals === 1 ? '' : 's'}</Chip>
                     : <Btn small disabled={cooling || g.attention < 1} onClick={() => act((gg) => S.pitchLp(gg, d.id, n.id))}>{cooling ? 'Try next month' : `Pitch · ${Math.round(S.pitchOdds(g, d, n.id) * 100)}%`}</Btn>}
                 </div>
-                <div className="num mt-0.5 text-[12px] text-ink2">Up to {money(n.maxCheck!)} · <Term k="pref">{pct(n.pref!, 0)} pref</Term> · <Term k="promote">{pct(n.promote!, 0)}{pro ? `/${Math.round(n.promote2! * 100)}%` : ''} promote</Term> · relationship {Math.round(n.rel)}</div>
+                <div className="num mt-0.5 text-[12px] text-ink2">{isLoyal(g, n) && <span className="mr-1.5 font-medium text-good">Loyal partner ·</span>}Up to {money(lpMaxCheck(g, n))} · <Term k="pref">{pct(n.pref!, 0)} pref</Term> · <Term k="promote">{pct(n.promote!, 0)}{pro ? `/${Math.round(n.promote2! * 100)}%` : ''} promote</Term> · relationship {Math.round(n.rel)}</div>
               </div>
             );
           })}
@@ -588,22 +628,25 @@ function Predev({ g, d, p, walk }: { g: Game; d: Deal; p: Parcel; walk: React.Re
         <div className="mb-1 mt-2.5 text-[13px] font-medium">Your co-investment share of the equity</div>
         <Seg value={d.gpPct} onChange={(v) => act((gg) => S.setGpPct(gg, d.id, v))} disabled={!lp} options={[0.05, 0.1, 0.2, 0.5].map((v) => ({ value: v, label: `${v * 100}%`, sub: money(pf.budget.equity * v) }))} />
         {!lp && <p className="mt-1.5 text-[12.5px] text-ink2">Without a partner you fund all {money(pf.budget.equity)} of equity yourself.</p>}
+        {costs.lps.some((c) => c.cost > 0) && <PassNote items={costs.lps} what="yes" />}
       </Section>
 
-      {pro && (
-        <Section title={<>4. <Term k="floating">Lender term sheets</Term></>}>
+      {pf.lenderOptions.length > 0 && (
+        <Section title={<>4. {pro ? <Term k="floating">Lender term sheets</Term> : <Term k="ltc">Lender</Term>}</>}>
+          {!pro && <p className="mb-1.5 text-[12.5px] text-ink2">Every bank that will lend has quoted. The biggest loan is picked for you unless you choose another.</p>}
           <div className="space-y-1.5">
             {pf.lenderOptions.map((o) => { const n = getNpc(g, o.id), on = pf.lenderId === o.id; return (
               <button key={o.id} type="button" aria-pressed={on} onClick={() => act((gg) => S.setLender(gg, d.id, o.id))} className={`w-full rounded-xl border p-2.5 text-left ${on ? 'border-accent bg-accent/10 ring-1 ring-accent' : 'border-line bg-white/60 hover:bg-white'}`}>
-                <div className="flex items-baseline justify-between gap-2"><span className="text-[13.5px] font-medium">{n.org}</span><span className="num text-[12.5px]">{money(o.loan)}</span></div>
-                <div className="num text-[12px] text-ink2">{pct(o.loan / o.total, 0)} of cost · floating {pct(o.rate, 2)} (base {pct(g.market.baseRate, 2)} + {pct(n.spread ?? 0, 2)}) · {pct(o.fee, 1)} fee · you need {money(o.total - o.loan)} equity</div>
+                <div className="flex items-baseline justify-between gap-2"><span className="text-[13.5px] font-medium">{n.org}{isLoyal(g, n) && <span className="ml-1.5 align-middle"><Chip tone="good">Loyal partner</Chip></span>}{n.courted?.lost && <span className="ml-1.5 align-middle"><Chip tone="bad">+25 bp: courted away</Chip></span>}</span><span className="num text-[12.5px]">{money(o.loan)}</span></div>
+                <div className="num text-[12px] text-ink2">{pct(o.loan / o.total, 0)} of cost · {pro ? `floating ${pct(o.rate, 2)} (base ${pct(g.market.baseRate, 2)} + ${pct(o.rate - g.market.baseRate, 2)})` : `fixed ${pct(o.rate, 2)}`} · {pct(o.fee, 2)} fee · you need {money(o.total - o.loan)} equity · {shortName(n)}, relationship {Math.round(n.rel)}</div>
               </button>
             ); })}
           </div>
+          {costs.lenders.some((c) => c.cost > 0) && <PassNote items={costs.lenders} what="quote" />}
         </Section>
       )}
 
-      <Section title={pro ? '5. Investment committee' : '4. Investment committee'}>
+      <Section title="5. Investment committee">
         <div className="rounded-xl border border-line bg-white/60 p-3">
           <div className="mb-2 flex items-center gap-3"><GradeBadge g={pf.score} /><div className="text-[13px] leading-snug"><span className="font-semibold">Deal score.</span> <span className="text-ink2">Based on the spread between what you build to and what buyers pay.</span></div></div>
           <Row label="Total project cost" value={money(pf.budget.total)} />

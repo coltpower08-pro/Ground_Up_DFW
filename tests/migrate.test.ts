@@ -52,6 +52,14 @@ describe('a Build 8 save', () => {
     // every person in today's Rolodex exists in the migrated save, and nobody lost their place
     for (const n of makeNpcs()) expect(g.npcs.some((x) => x.id === n.id), n.id).toBe(true);
     for (const n of old.npcs) expect(g.npcs.find((x) => x.id === n.id)!.rel).toBe(n.rel);
+    // Build 10: the second land broker and tenant rep arrive, and everyone gains the fields relationships now track
+    expect(old.npcs.some((n) => n.id === 'mags' || n.id === 'calvin')).toBe(false);
+    for (const n of g.npcs) {
+      expect(typeof n.baseline, n.id).toBe('number'); expect(n.lastTouch, n.id).toBe(g.day); expect(n.streak).toBe(0);
+      expect(n.log).toEqual([]); expect(n.used).toEqual([]); expect(n.courted ?? null).toBeNull();
+    }
+    expect(g.nextMove).toBeGreaterThan(g.day); expect(Number.isFinite(g.nextMove)).toBe(true);
+    for (const d of g.deals) { expect(Array.isArray(d.committed), `deal ${d.id}`).toBe(true); expect(g.npcs.some((n) => n.id === d.loan?.lenderId) || !d.loan).toBe(true); }
     expect(badNumbers(g).filter((b) => !NO_INVESTOR.test(b.split('=')[0]))).toEqual([]);
   });
 

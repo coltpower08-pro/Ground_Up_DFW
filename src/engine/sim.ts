@@ -8,11 +8,12 @@ import { BUYERS, MAP_REV, TENANTS, makeNpcs, makeParcels } from '../content/worl
 import { circling, competingFor, freshRivals, sellingNow, stepRivals, type RivalHooks } from './rivals';
 import { accrue, contributeTier, denseFlows, irrAnnual, payOut, sizePermLoan } from './finance';
 import { ATTORNEY_FEE, COMMON, CYCLE, CYCLE_NEXT, ENT, IOS, MF_FULL, OUTREACH_COST, PERM, PRODUCTS, REPORTS, SPEC, STAFF, TERMS, TYPE_LABEL, ACRE_RANGE } from './params';
-import { askPrice, baseCap, computeProforma, districtOf, entitlementKind, explainGrade, existingLeased, existingMarketNoi, getNpc, getParcel, makeAcct, usableAcres } from './proforma';
+import { askPrice, baseCap, computeProforma, districtOf, entitlementKind, explainGrade, existingLeased, existingMarketNoi, getNpc, getParcel, makeAcct, passedLenders, usableAcres } from './proforma';
 import { between, chance, pick, rand } from './rng';
+import { BUMP_DAYS, adjust, brokenPromise, brokerFor, choose, gcTrouble, initNpc, landBrokers, lenderRateAdj, lpMaxCheck, lpPitchBonus, maybeMove, monthlyDecay, isCooling, isLoyal, passCost, passOver, repFor, repPull, scheduleMove, sharesPockets, socialCap, SOCIAL_CAP, shortName, tenantReps, touch, wouldBump } from './relations';
 import {
   DAYS_PER_MONTH, LOC_LIMIT, MAX_ACTIVE, OVERHEAD,
-  type Bid, type Deal, type DealType, type Decision, type Game, type IosDesign, type Parcel,
+  type Bid, type Deal, type DealType, type Decision, type Game, type IosDesign, type Npc, type Parcel,
   type Lease, type Prospect, type RepKey, type ReportId, type SpecDesign, type StaffKey,
 } from './types';
 
@@ -44,6 +45,11 @@ export function migrate(g: Game): Game {
   g.achievements ??= []; g.unlocked ??= ['ios', 'spec']; g.career ??= 0; g.player ??= '';
   if (!g.market.idx) Object.assign(g.market, freshTypes());
   g.contested ??= { won: 0, lost: 0 };
+  // Build 10: a second land broker and tenant rep join the Rolodex, and every relationship starts keeping time from today
+  const roster = makeNpcs();
+  for (const n of roster) if (!g.npcs.some((x) => x.id === n.id)) g.npcs.splice(Math.min(g.npcs.length, roster.indexOf(n)), 0, n);
+  for (const n of g.npcs) { const f = roster.find((x) => x.id === n.id); if (f) n.blurb = f.blurb; initNpc(n, g.day); }
+  if (g.nextMove === undefined) scheduleMove(g);
   if (!g.rivals) {
     // a save from before rival firms existed: give them the years they would have had, off the map
     g.rivals = freshRivals(); g.rivalRng = (g.seed ^ 0x5bd1e995) | 0;
@@ -51,7 +57,7 @@ export function migrate(g: Game): Game {
     for (let m = 1; m <= Math.floor(today / DAYS_PER_MONTH); m++) { g.day = m * DAYS_PER_MONTH; stepRivals(g, rivalHooks, true); }
     g.day = today;
   }
-  for (const d of g.deals) { d.acq ??= false; d.reno ??= 'asis'; d.occ ??= 0; if (d.uw) { d.uw.leaseUp ??= d.type === 'ios' ? 3 : 6; d.uw.holdMonths ??= 6; } }
+  for (const d of g.deals) { d.acq ??= false; d.reno ??= 'asis'; d.occ ??= 0; d.committed ??= d.lpId ? [d.lpId] : []; d.repId ??= null; d.saleBroker ??= null; if (d.uw) { d.uw.leaseUp ??= d.type === 'ios' ? 3 : 6; d.uw.holdMonths ??= 6; } }
   const all = makeParcels();
   if ((g.map ?? 1) < MAP_REV) {
     // the map was redrawn: rule-built sites nobody has touched are replaced by today's; ones in a deal stay exactly as they were
@@ -83,6 +89,8 @@ export function newGame(seed = Date.now() % 2147483647, firmName = 'Your Develop
     cycle: { phase: 'expansion', monthsLeft: 10 + (seed % 7) },
     achievements: [], unlocked: ['ios', 'spec'],
   };
+  for (const n of g.npcs) initNpc(n, 0);
+  scheduleMove(g, 0);
   initExisting(g);
   return g;
 }
@@ -115,6 +123,11 @@ function capitalCall(g: Game, d: Deal, amt: number) {
   g.cash -= amt; d.acct!.gpCap += amt; d.capCalls += amt; flow(g, d, 0, -amt);
   if (d.acct!.tier) contributeTier(d.acct!, amt);
   news(g, `${d.name} ran out of budget. You covered ${$(amt)} from firm cash.`, 'bad');
+  // the investor in the deal hears about every call: met from cash is a promise kept, met on the credit line is a worry
+  const lp = d.lpId ? getNpc(g, d.lpId) : null;
+  if (!lp) return;
+  if (g.cash >= 0) adjust(g, lp, 1, `Capital call on ${d.name} met from firm cash`, { touch: true });
+  else if (g.day - (d.shortDay ?? -999) >= 90) { d.shortDay = g.day; brokenPromise(g, lp, 6, `A capital call on ${d.name} had to go on your credit line`); news(g, `${shortName(lp)} heard the ${d.name} capital call went on your credit line. Investors talk.`, 'bad'); }
 }
 function overrun(g: Game, d: Deal, amt: number) {
   const con = d.con!;
@@ -181,12 +194,15 @@ export function offerOdds(g: Game, p: Parcel, price: number): number {
   if (p.counterPrice && price >= p.counterPrice) return 1;
   const disc = 1 - price / askPrice(g, p);
   // a seller with a second buyer circling has less reason to take a low offer
-  return clamp(0.95 - disc * (circling(g, p.id) ? 7.5 : 5) + (getNpc(g, 'dusty').rel - 50) / 200 + (p.offMarket ? 0.05 : 0), 0.02, 0.98);
+  // and the land broker for that side of town decides how seriously the seller takes you; a loyal one gets you first look
+  const b = brokerFor(g, p), loyal = isLoyal(g, b);
+  return clamp(0.95 - disc * (circling(g, p.id) && !loyal ? 7.5 : 5) + (b.rel - 58) / 200 + (loyal ? 0.05 : 0) + (p.offMarket ? 0.05 : 0), 0.02, 0.98);
 }
 
 export function visibleParcels(g: Game): Parcel[] {
-  const dusty = getNpc(g, 'dusty').rel;
-  return g.parcels.filter((p) => !p.offMarket || dusty >= 60 || p.status !== 'available');
+  // a pocket listing shows only while the land broker for that territory is sharing them
+  const open = new Map(landBrokers(g).map((b) => [b.id, sharesPockets(g, b)]));
+  return g.parcels.filter((p) => !p.offMarket || p.status !== 'available' || open.get(brokerFor(g, p).id));
 }
 
 function blankDeal(g: Game, p: Parcel, type: DealType, price: number, id: string): Deal {
@@ -199,7 +215,7 @@ function blankDeal(g: Game, p: Parcel, type: DealType, price: number, id: string
     known: { env: false, soils: false, easement: false },
     ent: { kind: entitlementKind(p, type), status: 'none', attorney: false, outreach: false, odds: 0, decisionDay: 0, conditionsCost: 0, attempts: 0 },
     ios: { surface: 'stabilized', security: 'basic' }, spec: { coverage: 0.35, clear: 32, extras: false },
-    gcId: null, lpId: null, lpCooldown: {}, gpPct: 0.1, pursuit: 0, budget: null, uw: null, loan: null, cash: 0, acct: null,
+    gcId: null, lpId: null, lpCooldown: {}, committed: [], repId: null, saleBroker: null, gpPct: 0.1, pursuit: 0, budget: null, uw: null, loan: null, cash: 0, acct: null,
     flows: [], con: null, askFactor: 1, prospect: null, leases: [], lenderChoice: null, terms: 'standard', sale: { stage: 'none', day: 0, bid: null },
     devFeePaid: 0, costToDate: 0, closeDay: 0, promotePaid: 0, capCalls: 0, result: null, log: [],
   };
@@ -244,7 +260,7 @@ export function makeOffer(g: Game, parcelId: string, type: DealType, price: numb
   if (other) { other.eye = null; g.contested = g.contested ?? { won: 0, lost: 0 }; g.contested.won++; news(g, `You tied up ${p.name.replace(/ \(.*\)/, '')} before ${other.name} could move on it.`, 'good'); }
   unlock(g, 'loi', 'earnest', 'dd', 'floodplain', 'frontage', 'interchange', 'hbu', 'residual', 'hurdle', 'vacancy', 'absorption');
   unlock(g, ...(type === 'retail' ? ['traffic', 'rooftops', 'anchor', 'hardcorner'] : type === 'office' ? ['officejobs', 'classa'] : type === 'mf' ? ['renters', 'schools'] : ['laborpool']));
-  bumpRep(g, 'brokers', 1);
+  bumpRep(g, 'brokers', 1); touch(g, brokerFor(g, p));
   return ok(`Offer accepted at ${$(price)}. You have 60 days of due diligence.`);
 }
 
@@ -253,7 +269,7 @@ export function walkDeal(g: Game, id: string): Result {
   if (!['dd', 'entitlement', 'predev'].includes(d.phase)) return no('It is too late to walk away from this deal.');
   const p = getParcel(g, d.parcelId);
   let lost = d.pursuit;
-  if (!d.earnestHard) g.cash += d.earnest; else { lost += d.earnest; bumpRep(g, 'brokers', -2); }
+  if (!d.earnestHard) g.cash += d.earnest; else { lost += d.earnest; brokenPromise(g, brokerFor(g, p), 8, `You walked from ${p.name.replace(/ \(.*\)/, '')} after the deposit went hard`, 2); }
   g.stats.deadDealCosts += lost;
   d.phase = 'dead'; p.status = 'available';
   g.decisions = g.decisions.filter((x) => x.dealId !== id);
@@ -365,6 +381,7 @@ export function startEntitlement(g: Game, id: string, attorney: boolean, outreac
   const cost = (d.ent.attempts ? 15000 : e.fee) + (attorney ? ATTORNEY_FEE : 0) + (outreach ? OUTREACH_COST : 0);
   spendPursuit(g, d, cost);
   d.ent = { ...d.ent, status: 'pending', attorney, outreach, odds: entOdds(g, d, attorney, outreach), decisionDay: g.day + (d.ent.attempts ? 60 : e.days) };
+  touch(g, getNpc(g, 'vega'));
   log(g, d, `${e.label} application filed.`);
   return ok(`${e.label} filed. The hearing is in ${d.ent.attempts ? 60 : e.days} days.`);
 }
@@ -415,7 +432,7 @@ export function pitchOdds(g: Game, d: Deal, lpId: string): number {
   const lp = getNpc(g, lpId), pf = computeProforma(g, d);
   const bonus = { A: 0.15, B: 0.08, C: 0, D: -0.15, F: -0.3 }[pf.score];
   const pro = g.difficulty === 'pro' ? CYCLE[g.cycle.phase].appetite + TERMS[d.terms].pitch : 0;
-  return clamp(0.25 + lp.rel / 150 + (g.rep.investors - 35) / 200 + bonus + (g.staff.analyst ? 0.05 : 0) + pro, 0.03, 0.97);
+  return clamp(0.25 + lp.rel / 150 + (g.rep.investors - 35) / 200 + bonus + (g.staff.analyst ? 0.05 : 0) + pro + lpPitchBonus(g, lp), 0.03, 0.97);
 }
 
 export function pitchLp(g: Game, id: string, lpId: string): Result {
@@ -427,12 +444,13 @@ export function pitchLp(g: Game, id: string, lpId: string): Result {
   g.attention -= 1;
   unlock(g, 'lpgp', 'pref', 'promote');
   if (chance(g, pitchOdds(g, d, lpId))) {
-    d.lpId = lpId; lp.rel = clamp(lp.rel + 3, 0, 100);
+    d.lpId = lpId; adjust(g, lp, 3, `Committed to ${d.name}`, { touch: true });
+    d.committed = [...new Set([...(d.committed ?? []), lpId])];
     d.gpPct = Math.max(d.gpPct, lp.minCoinvest ?? 0.05);
     log(g, d, `${lp.name} committed as equity partner.`);
     return ok(`${lp.name} is in. They will fund the investor share of the equity at closing.`);
   }
-  d.lpCooldown[lpId] = g.day + 30;
+  d.lpCooldown[lpId] = g.day + 30; touch(g, lp);
   return no(`${lp.name} passed for now. Build the relationship or improve the deal, then try again in a month.`);
 }
 
@@ -443,7 +461,7 @@ export function closeBlockers(g: Game, d: Deal): string[] {
   if (!pf.lenderId) out.push('No lender will finance this yet.');
   const lp = d.lpId ? getNpc(g, d.lpId) : null;
   if (lp) {
-    if (pf.budget.lpEquity > (lp.maxCheck ?? 0)) out.push(`${lp.name} can invest at most ${$(lp.maxCheck ?? 0)}. Raise your own share or find a bigger partner.`);
+    if (pf.budget.lpEquity > lpMaxCheck(g, lp)) out.push(`${lp.name} can invest at most ${$(lpMaxCheck(g, lp))}. Raise your own share or find a bigger partner.`);
     if (d.gpPct < (lp.minCoinvest ?? 0.05) - 1e-9) out.push(`${lp.name} requires you to co-invest at least ${Math.round((lp.minCoinvest ?? 0.05) * 100)}%.`);
   }
   const need = pf.budget.gpEquity - d.pursuit - d.earnest;
@@ -465,9 +483,12 @@ export function closeDeal(g: Game, id: string): Result {
   flow(g, d, -b.lpEquity, -b.gpEquity);
   d.cash = b.equity - d.pursuit - d.earnest;
   d.costToDate = d.pursuit + d.earnest;
-  d.loan = { lenderId: pf.lenderId!, commit: b.loan, rate: pf.rate, balance: 0, spread: getNpc(g, pf.lenderId!).spread === undefined ? undefined : getNpc(g, pf.lenderId!).spread! - (d.acq && existingLeased(p) >= 0.9 ? 0.015 : 0) };
+  d.loan = { lenderId: pf.lenderId!, commit: b.loan, rate: pf.rate, balance: 0, spread: getNpc(g, pf.lenderId!).spread === undefined ? undefined : getNpc(g, pf.lenderId!).spread! + lenderRateAdj(g, getNpc(g, pf.lenderId!)) - (d.acq && existingLeased(p) >= 0.9 ? 0.015 : 0) };
   pay(g, d, b.land - d.earnest + b.closing + b.loan * pf.fee + b.soft * 0.4);
-  const delay = d.known.env && p.hidden.env === 'major' ? 60 : 0;
+  let delay = d.known.env && p.hidden.env === 'major' ? 60 : 0;
+  // a contractor who has stopped returning your calls starts your job after the clients they would rather keep
+  if (gc && wouldBump(gc)) { delay += BUMP_DAYS; news(g, `${gc.name} put a bigger client's job ahead of ${d.name}. Crews arrive three weeks late.`, 'bad'); }
+  lockPartners(g, d, pf, p);
   d.con = { daysTotal: pf.conMonths * DAYS_PER_MONTH, daysDone: 0, delayDays: delay, paidFrac: 0, hardBudget: b.hard, contingencyLeft: b.contingency, overrun: 0, surprisesDone: false, doneDay: 0 };
   d.phase = 'construction'; p.status = 'owned';
   unlock(g, 'waterfall'); bumpRep(g, 'brokers', 2); bumpRep(g, 'lenders', 1);
@@ -487,7 +508,47 @@ export function closeDeal(g: Game, id: string): Result {
   return ok('Closed. Construction has started.');
 }
 
+/** Closing locks the team in: the winners gain, and everyone who quoted or bid and lost remembers it. */
+function lockPartners(g: Game, d: Deal, pf: ReturnType<typeof computeProforma>, p: Parcel) {
+  const lost = passedLenders(g, pf);
+  for (const n of lost) passOver(g, n, `Quoted the ${d.name} loan and lost it`);
+  choose(g, getNpc(g, pf.lenderId!), 3, `Won the ${d.name} loan`);
+  if (d.gcId) {
+    for (const n of g.npcs) if (n.role === 'gc' && n.id !== d.gcId) passOver(g, n, `Bid ${d.name} and lost`);
+    choose(g, getNpc(g, d.gcId), 3, `Awarded the ${d.name} contract`);
+  }
+  for (const id of d.committed ?? []) if (id !== d.lpId) passOver(g, getNpc(g, id), `Said yes to ${d.name}, then was left out`, 2, 4);
+  if (d.lpId) choose(g, getNpc(g, d.lpId), 1, `Invested in ${d.name}`);
+  if (lost.length || d.gcId) unlock(g, 'passedover');
+  if (g.npcs.some((n) => isLoyal(g, n))) unlock(g, 'loyal');
+  choose(g, brokerFor(g, p), 1, `Brokered ${p.name.replace(/ \(.*\)/, '')}`);
+}
+/** What closing today would cost in goodwill: each partner who would be passed over, and by about how much. */
+export function passCosts(g: Game, d: Deal): { lenders: { n: Npc; cost: number }[]; gcs: { n: Npc; cost: number }[]; lps: { n: Npc; cost: number }[] } {
+  const pf = computeProforma(g, d);
+  return {
+    lenders: passedLenders(g, pf).map((n) => ({ n, cost: passCost(n) })),
+    gcs: d.gcId ? g.npcs.filter((n) => n.role === 'gc' && n.id !== d.gcId).map((n) => ({ n, cost: passCost(n) })) : [],
+    lps: (d.committed ?? []).filter((id) => id !== d.lpId).map((id) => ({ n: getNpc(g, id), cost: passCost(getNpc(g, id), 2, 4) })),
+  };
+}
+
 // ---------- leasing ----------
+
+/** Give one tenant rep the first call on this space. Their clients come sooner; the other rep is passed over. One choice per property. */
+export function setRep(g: Game, id: string, repId: string): Result {
+  const d = getDeal(g, id), n = getNpc(g, repId);
+  if (!n || n.role !== 'tenantrep') return no('Pick a tenant rep.');
+  if (d.repId) return no(`${shortName(getNpc(g, d.repId))} already has the first call on this space.`);
+  if (!d.budget || fullyLeased(d) || d.type === 'mf') return no('There is no space here for a tenant rep to work.');
+  d.repId = repId;
+  for (const o of tenantReps(g)) if (o.id !== repId) passOver(g, o, `${shortName(n)} got the first call on ${d.name}`);
+  adjust(g, n, 2, `Given the first call on ${d.name}`, { touch: true });
+  n.streak = Math.max(0, n.streak ?? 0) + 1;
+  log(g, d, `${n.name} has the first call on the space.`);
+  unlock(g, 'passedover');
+  return ok(`${shortName(n)} will bring clients here first.`);
+}
 
 export function setAsk(g: Game, id: string, f: number) { getDeal(g, id).askFactor = f; }
 
@@ -498,7 +559,7 @@ export function arrivalOdds(g: Game, d: Deal): number {
   const pre = d.phase === 'construction' && !d.acq ? 0.5 : 1;
   const cyc = g.difficulty === 'pro' ? CYCLE[g.cycle.phase].demand : 1;
   const crowd = Math.max(0.6, 1 - 0.15 * competingFor(g, d.type, getParcel(g, d.parcelId).district).length); // rivals leasing the same product nearby
-  return clamp(base * crowd * demandFor(g, getParcel(g, d.parcelId), d.type) * askF * quality * pre * cyc * (g.staff.leasing ? 1.3 : 1) * (0.7 + getNpc(g, 'priya').rel * 0.006) * (0.85 + g.rep.tenants / 200), 0.02, 0.95);
+  return clamp(base * crowd * demandFor(g, getParcel(g, d.parcelId), d.type) * askF * quality * pre * cyc * (g.staff.leasing ? 1.3 : 1) * (0.7 + repPull(g, d) * 0.006) * (0.85 + g.rep.tenants / 200), 0.02, 0.95);
 }
 
 function makeProspect(g: Game, d: Deal): Prospect {
@@ -547,17 +608,24 @@ function signLease(g: Game, d: Deal) {
   if (beaten && !d.beatRival) { d.beatRival = true; g.contested = g.contested ?? { won: 0, lost: 0 }; g.contested.won++; news(g, `${p.tenant} chose ${d.name} over ${beaten.name}'s competing space.`, 'good'); }
   pay(g, d, p.ti + p.lc);
   if (d.phase === 'leasing' && fullyLeased(d)) d.phase = 'operations';
-  bumpRep(g, 'tenants', 2); getNpc(g, 'priya').rel = clamp(getNpc(g, 'priya').rel + 2, 0, 100);
+  bumpRep(g, 'tenants', 2); choose(g, repFor(g, d), 2, `${p.tenant} signed at ${d.name}`);
   log(g, d, `Lease signed with ${p.tenant}: ${$(p.rentAnnual)}/yr for ${p.termMonths / 12} years.`);
   news(g, `${d.name}: lease signed with ${p.tenant}.`, 'good');
 }
 
 // ---------- sale ----------
 
-export function listForSale(g: Game, id: string): Result {
+/** How much a land broker's effort moves the bids on a listing: up to 1% more from a broker who rates you, up to 1.5% less from one who does not. */
+export const listingLift = (g: Game, n: Npc) => 1 + clamp((n.rel - 65) / 35, -1.5, 1) * 0.01 + (isLoyal(g, n) ? 0.0025 : 0);
+
+export function listForSale(g: Game, id: string, brokerId?: string): Result {
   const d = getDeal(g, id);
   if (d.phase !== 'operations' || !fullyLeased(d)) return no('Lease the whole property before taking it to market.');
   if (d.sale.stage !== 'none') return no('Already on the market.');
+  // the listing goes to one land broker; the other one notices
+  const home = brokerFor(g, getParcel(g, d.parcelId)), b = landBrokers(g).find((n) => n.id === brokerId) ?? home;
+  if (d.saleBroker !== b.id) for (const o of landBrokers(g)) if (o.id !== b.id) passOver(g, o, `${shortName(b)} got the ${d.name} listing`);
+  d.saleBroker = b.id; adjust(g, b, 1, `Given the ${d.name} listing`, { touch: true }); b.streak = Math.max(0, b.streak ?? 0) + 1;
   d.sale = { stage: 'marketing', day: g.day + 45, bid: null };
   unlock(g, 'caprate', 'retrade');
   log(g, d, 'Listed for sale. Offers are due in 45 days.');
@@ -567,7 +635,8 @@ export function listForSale(g: Game, id: string): Result {
 function callForOffers(g: Game, d: Deal) {
   const { value, cap } = estimateValue(g, d);
   const also = sellingNow(g, d.type)[0], split = also ? 0.985 : 1; // buyers with a second choice bid a little less
-  const mk = (kind: Bid['kind'], f: number, note: string): Bid => ({ buyer: pick(g, BUYERS[kind]), kind, price: round(value * f * split * between(g, 0.985, 1.015), 5000), note });
+  const lister = d.saleBroker ? getNpc(g, d.saleBroker) : null, lift = lister ? listingLift(g, lister) : 1; // a broker who likes you works the listing harder
+  const mk = (kind: Bid['kind'], f: number, note: string): Bid => ({ buyer: pick(g, BUYERS[kind]), kind, price: round(value * f * split * lift * between(g, 0.985, 1.015), 5000), note });
   const bids = [
     mk('institution', 0.97, 'All cash. Has never failed to close.'),
     mk('private', 1.0, '1031 exchange buyer. Motivated, but known to ask for a price cut late.'),
@@ -612,10 +681,14 @@ function completeSale(g: Game, d: Deal, price: number) {
   const lp = d.lpId ? getNpc(g, d.lpId) : null;
   if (lp) {
     const delta = lpIrr >= 0.18 ? 12 : lpIrr >= 0.12 ? 7 : lpIrr >= lp.pref! ? 3 : lpIrr >= 0 ? -5 : -15;
-    bumpRep(g, 'investors', delta); lp.rel = clamp(lp.rel + delta * 1.5, 0, 100);
+    bumpRep(g, 'investors', delta);
+    const irrText = Number.isFinite(lpIrr) ? `${Math.round(lpIrr * 100)}%` : 'no return';
+    if (lpIrr < 0) { brokenPromise(g, lp, -delta * 1.5, `${d.name} lost investors money`, 0); touch(g, lp); }
+    else adjust(g, lp, delta * 1.5, `${d.name} sold: ${irrText} a year to investors`, { touch: true });
   }
   bumpRep(g, 'lenders', 5); bumpRep(g, 'brokers', 3);
-  const lender = getNpc(g, d.loan!.lenderId); lender.rel = clamp(lender.rel + 8, 0, 100);
+  adjust(g, getNpc(g, d.loan!.lenderId), 5, `${d.name} sold and the loan was repaid in full`, { touch: true });
+  if (d.saleBroker) choose(g, getNpc(g, d.saleBroker), 2, `Sold ${d.name}`);
   unlock(g, 'irr', 'multiple', 'waterfall');
   log(g, d, `Sold for ${$(price)}.`);
   news(g, `${d.name} sold for ${$(price)}.`, 'good');
@@ -639,18 +712,26 @@ export function refiQuote(g: Game, d: Deal) {
   return { rate, loan, fee, payoff, proceeds: loan - fee - payoff, binding: size.binding, value: est.value, noi, eligible };
 }
 
+/** A refinance inside two years of closing pays the construction lender off sooner than they planned for. */
+export const refiEarly = (g: Game, d: Deal) => !!d.loan && !d.loan.perm && g.day - d.closeDay < 720;
+
 export function refinance(g: Game, id: string): Result {
   const d = getDeal(g, id), q = refiQuote(g, d);
   if (!q.eligible) return no('Refinancing needs a fully leased property with rent flowing and no sale in progress.');
   if (q.proceeds < 0) return no(`The new loan would not cover the old one. You would have to bring ${$(-q.proceeds)}.`);
-  d.loan = { lenderId: d.loan!.lenderId, commit: q.loan, balance: q.loan, rate: q.rate, perm: true };
+  const lenderWas = d.loan!.lenderId, early = refiEarly(g, d);
+  d.loan = { lenderId: lenderWas, commit: q.loan, balance: q.loan, rate: q.rate, perm: true };
   d.costToDate += q.fee;
   d.cash += q.proceeds;
   const reserve = q.loan * (q.rate / 12) * 2, amt = Math.max(0, d.cash - reserve);
   const out = payOut(d.acct!, amt);
   d.cash -= amt; g.cash += out.gp; flow(g, d, out.lp, out.gp);
   d.promotePaid += out.promote; g.stats.promoteEarned += out.promote; g.stats.lpDistributed += out.lp;
-  bumpRep(g, 'lenders', 2); unlock(g, 'refi', 'dscr'); g.flags.refi = true; checkAchievements(g);
+  // the construction lender planned on that interest; paying off inside two years stings a little
+  const old = getNpc(g, lenderWas);
+  if (early) brokenPromise(g, old, 3, `${d.name} was refinanced early and the loan paid off`, 1); else { bumpRep(g, 'lenders', 2); touch(g, old); }
+  if (d.lpId) touch(g, getNpc(g, d.lpId));
+  unlock(g, 'refi', 'dscr'); g.flags.refi = true; checkAchievements(g);
   log(g, d, `Refinanced with a ${$(q.loan)} permanent loan at ${(q.rate * 100).toFixed(2)}%. Paid out ${$(amt)} to the partners.`);
   news(g, `${d.name} refinanced. ${$(amt)} went to you and your investors, and you still own it.`, 'good');
   return ok(`Refinanced. ${$(out.lp)} went to investors and ${$(out.gp)} to you.`);
@@ -699,12 +780,15 @@ export function network(g: Game, npcId: string, kind: 'coffee' | 'outing'): Resu
   if (g.attention < ap) return no('You are out of attention this month. It refills on the 1st.');
   if (g.cash < cost) return no('Not enough cash.');
   g.attention -= ap; g.cash -= cost;
-  const gain = Math.round(kind === 'coffee' ? between(g, 4, 7) : between(g, 11, 15));
-  n.rel = clamp(n.rel + gain, 0, 100);
+  // socialising only goes so far: to 70 at best, and less with someone you keep passing over
+  const cap = socialCap(n), gain = Math.max(0, Math.min(Math.round(kind === 'coffee' ? between(g, 4, 7) : between(g, 11, 15)), Math.floor(cap - n.rel)));
+  const got = Math.round(adjust(g, n, gain, kind === 'coffee' ? 'Coffee' : 'A dinner or a day out', { touch: true, exact: true }));
+  if (gain <= 0) touch(g, n);
   const key: RepKey = n.role === 'lp' ? 'investors' : n.role === 'lender' ? 'lenders' : n.role === 'city' ? 'city' : n.role === 'tenantrep' ? 'tenants' : 'brokers';
   bumpRep(g, key, 1);
-  if (npcId === 'dusty' && n.rel >= 60 && !g.flags.pocket) { g.flags.pocket = true; news(g, 'Dusty shared two pocket listings. Look for them on the map.', 'good'); }
-  return ok(`${n.name}: relationship +${gain}.`);
+  unlock(g, 'reldecay');
+  if (got <= 0) return ok(cap < SOCIAL_CAP ? `${n.name}: good to stay in touch, but coffee will not make up for being passed over. They want the next deal.` : `${n.name}: good to stay in touch. Past ${SOCIAL_CAP}, it takes deals together, not coffee.`);
+  return ok(`${n.name}: relationship +${got}.`);
 }
 
 // ---------- decisions ----------
@@ -727,7 +811,7 @@ export function resolveDecision(g: Game, decId: number, optionId: string): Resul
       if (optionId === 'walk') return walkDeal(g, d!.id);
       if (optionId === 'credit') {
         const p = getParcel(g, d!.parcelId);
-        const odds = (key === 'env' ? (p.hidden.env === 'major' ? 0.45 : 0.6) : key === 'easement' ? 0.55 : 0.5) + (getNpc(g, 'dusty').rel - 50) / 250;
+        const odds = (key === 'env' ? (p.hidden.env === 'major' ? 0.45 : 0.6) : key === 'easement' ? 0.55 : 0.5) + (brokerFor(g, p).rel - 50) / 250;
         if (chance(g, odds)) {
           const credit = round(cost * (key === 'env' && p.hidden.env === 'major' ? 0.75 : 1), 500);
           d!.price -= credit; log(g, d!, `Seller agreed to a ${$(credit)} price cut.`); msg = `The seller agreed to cut the price by ${$(credit)}.`;
@@ -740,9 +824,14 @@ export function resolveDecision(g: Game, decId: number, optionId: string): Resul
       return walkDeal(g, d!.id);
     case 'changeOrder': {
       const { cost } = dec.data as { cost: number };
-      if (optionId === 'approve') { overrun(g, d!, cost); msg = `Change order approved: ${$(cost)}.`; }
-      else if (chance(g, 0.5)) msg = 'The contractor backed down. No cost.';
-      else { overrun(g, d!, cost * 0.6); d!.con!.delayDays += 15; msg = `You settled at ${$(cost * 0.6)} and lost two weeks arguing.`; }
+      const gc = d!.gcId ? getNpc(g, d!.gcId) : null;
+      if (optionId === 'approve') { overrun(g, d!, cost); msg = `Change order approved: ${$(cost)}.`; if (gc) adjust(g, gc, 1, `Change order on ${d!.name} paid without a fight`, { touch: true }); }
+      else {
+        // a dispute costs goodwill whoever wins, and most when the contractor ends up eating the bill
+        if (chance(g, 0.5)) { msg = 'The contractor backed down. No cost.'; if (gc) brokenPromise(g, gc, 7, `You disputed a change order on ${d!.name} and they ate the cost`); }
+        else { overrun(g, d!, cost * 0.6); d!.con!.delayDays += 15; msg = `You settled at ${$(cost * 0.6)} and lost two weeks arguing.`; if (gc) brokenPromise(g, gc, 5, `You disputed a change order on ${d!.name}`); }
+        if (gc) { msg += ` ${gc.name} will remember it.`; unlock(g, 'codispute'); }
+      }
       log(g, d!, msg);
       break;
     }
@@ -753,7 +842,7 @@ export function resolveDecision(g: Game, decId: number, optionId: string): Resul
       else if (optionId === 'pass') { d!.prospect = null; msg = 'You passed. Marketing continues.'; }
       else {
         p.countered = true;
-        const r = rand(g), okOdds = 0.45 + (getNpc(g, 'priya').rel - 30) / 200 + (g.staff.leasing ? 0.1 : 0);
+        const r = rand(g), okOdds = 0.45 + (repFor(g, d!).rel - 30) / 200 + (g.staff.leasing ? 0.1 : 0);
         if (r < okOdds) { p.rentAnnual = round(p.rentAnnual * 1.04, 100); p.lc = round(p.lc * 1.04, 100); signLease(g, d!); msg = 'They accepted your counter. Lease signed at the higher rent.'; }
         else if (r < okOdds + 0.3) { offerProspect(g, d!); msg = 'They held firm at their original offer.'; }
         else { d!.prospect = null; msg = 'They walked and signed somewhere else.'; }
@@ -860,7 +949,8 @@ function payProgress(g: Game, d: Deal) {
 function constructionEvents(g: Game, d: Deal) {
   const gc = getNpc(g, d.gcId!), con = d.con!;
   const pm = g.staff.pm ? 0.6 : 1;
-  if (chance(g, (gc.delayRisk ?? 0.1) * pm)) {
+  const trouble = gcTrouble(g, gc); // a contractor who values your business staffs your job properly
+  if (chance(g, (gc.delayRisk ?? 0.1) * pm * trouble)) {
     const days = Math.round(between(g, 8, 18)); con.delayDays += days;
     news(g, `${d.name}: ${pick(g, ['a week of storms', 'a short-handed crew', 'a late material delivery', 'a stretch of 105-degree days'])} cost ${days} days.`, 'bad');
     log(g, d, `Schedule slipped ${days} days.`); return;
@@ -871,14 +961,14 @@ function constructionEvents(g: Game, d: Deal) {
     log(g, d, `Material price increase: ${$(c)}.`); return;
   }
   const coRate = gc.id === 'redriver' ? 0.2 : gc.id === 'cowtown' ? 0.1 : 0.06;
-  if (chance(g, coRate * pm)) {
+  if (chance(g, coRate * pm * trouble)) {
     const cost = round(con.hardBudget * between(g, 0.008, 0.018), 500);
     decide(g, {
       kind: 'changeOrder', dealId: d.id, title: 'Change order request',
       body: `${gc.name} wants ${$(cost)} more for ${pick(g, ['unsuitable fill they had to haul off', 'a utility line that was not on the drawings', 'extra drainage the inspector asked for'])}. You have ${$(con.contingencyLeft)} of contingency left.`,
       advisor: { who: 'cm', line: 'Some change orders are fair. Fighting one can save money or cost you two weeks.' },
       data: { cost },
-      options: [{ id: 'approve', label: `Approve ${$(cost)}` }, { id: 'fight', label: 'Dispute it', detail: 'Even odds: no cost, or a partial payment plus a two-week delay.' }],
+      options: [{ id: 'approve', label: `Approve ${$(cost)}` }, { id: 'fight', label: 'Dispute it', detail: `Even odds: no cost, or a partial payment plus a two-week delay. Either way it costs 5 to 7 points with ${gc.name}.` }],
     });
   }
 }
@@ -909,7 +999,11 @@ function monthClose(g: Game) {
     if (!d.budget || d.phase === 'sold' || d.phase === 'dead') continue;
     const a = d.acct!, loan = d.loan!;
     accrue(a);
-    if (d.phase === 'construction') { payProgress(g, d); constructionEvents(g, d); }
+    if (d.phase === 'construction') {
+      payProgress(g, d); if (d.gcId) constructionEvents(g, d);
+      // monthly draws keep you talking to the banker and the builder
+      touch(g, getNpc(g, loan.lenderId)); if (d.gcId) touch(g, getNpc(g, d.gcId));
+    }
     const rent = currentRent(g, d) / 12;
     d.cash += rent;
     if (d.phase === 'leasing') pay(g, d, d.budget.total * COMMON.vacantCarryPctMonthly * (1 - leasedShare(d)));
@@ -966,6 +1060,7 @@ function monthClose(g: Game) {
           d.cash -= amt; g.cash += out.gp; flow(g, d, out.lp, out.gp);
           d.promotePaid += out.promote; g.stats.promoteEarned += out.promote; g.stats.lpDistributed += out.lp;
           news(g, `${d.name} paid a quarterly distribution of ${$(amt)}.`, 'good');
+          if (d.lpId && out.lp > 0) touch(g, getNpc(g, d.lpId)); // a check in the mail counts as staying in touch
         }
       }
     }
@@ -1004,6 +1099,18 @@ function monthClose(g: Game) {
   if (g.marketHistory.length > 120) g.marketHistory.shift();
   if (m > 2 && chance(g, 0.07)) { const e = pick(g, WORLD_EVENTS); e.apply(g); news(g, e.text, e.tone); }
   stepRivals(g, rivalHooks);
+  // relationships: the quiet ones cool, and now and then someone changes firms
+  const cool = g.npcs.filter((n) => isCooling(g, n)).length;
+  monthlyDecay(g);
+  if (cool && !g.flags.coolingSeen) { g.flags.coolingSeen = true; unlock(g, 'reldecay'); news(g, 'Some of your contacts have not heard from you in six months and are starting to cool. The Rolodex shows who.', 'info'); }
+  if (g.npcs.some((n) => n.courted)) unlock(g, 'courted');
+  const mv = maybeMove(g);
+  if (mv) {
+    unlock(g, 'jobmove');
+    notice(g, `${mv.person} has changed firms`, `${mv.person} has left ${mv.from.org} for ${mv.to.org}, taking over from ${mv.replaced}. Your relationship there is now ${Math.round(mv.relAfter)} (it was ${Math.round(mv.hadThere)}). ${mv.from.org} has put ${mv.successor} on your account, who does not know you yet: ${Math.round(mv.from.rel)}.`, undefined,
+      { who: 'analyst', line: 'Relationships belong to people, not to letterhead. Most of your history went with them. The old firm is starting over with you, so buy the new banker a coffee.' });
+    news(g, `${mv.person} left ${mv.from.org} for ${mv.to.org}.`, 'info');
+  }
   if (m === 6) unlock(g, 'league', 'competingsupply');
   if (g.career && m >= g.career * 12) {
     g.over = true;
