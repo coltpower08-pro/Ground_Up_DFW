@@ -149,7 +149,10 @@ export class Map3D {
   private hover: string | null = null;
   private pointers = new Map<number, { x: number; y: number }>();
   private drag: { x: number; y: number; moved: number; pinch: number; twist: number; mini: boolean; rotate: boolean } | null = null;
-  private sites = new Map<string, { key: string; model: SiteModel; frame: THREE.Group; frameKey: string }>();
+  private sites = new Map<string, { key: string; model: SiteModel; frame: THREE.Group; frameKey: string; prog: number }>();
+  private dt = 0.016;
+  private fly: { t: number; dur: number; fx: number; fz: number; fd: number; tx: number; tz: number; td: number } | null = null;
+  private lastInput = 0;
   private near: THREE.Object3D[] = []; // scenery hidden when far away
   // close-up detail: kit models stand in for the simple shapes in the few tiles around the camera
   private kit: Kit | null = null;
@@ -605,17 +608,23 @@ export class Map3D {
     for (const p of g.parcels) {
       const cur = this.sites.get(p.id);
       if (!this.view.visible.has(p.id)) { if (cur) { this.dropSite(cur); this.sites.delete(p.id); } continue; }
-      const d = dealBy.get(p.id), key = siteKey(p, d);
+      const d = dealBy.get(p.id), lite = this.level === 'low', key = siteKey(p, d, g.day) + (lite ? '|lite' : '') + (d ? g.firmName : '');
       const mine = !!d && d.phase !== 'sold', sel = this.view.selParcel === p.id, hov = this.hover === p.id;
       const oc = this.overlayColor(p);
       const frameKey = [sel, hov, mine, p.status, oc, this.view.pulse === p.id].join('|');
       let s = cur;
       if (!s || s.key !== key) {
         if (s) { this.scene.remove(s.model.group); disposeGroup(s.model.group); }
-        const model = buildSite(p, d); model.group.scale.set(SITE_SCALE, 1, SITE_SCALE); model.group.position.x += (p.tile.w * (1 - SITE_SCALE)) / 2; model.group.position.z += (p.tile.h * (1 - SITE_SCALE)) / 2; applyNight(model.group, Math.max(0, (this.atmos.night - 0.25) / 0.75)); this.scene.add(model.group);
-        s = { key, model, frame: s?.frame ?? new THREE.Group(), frameKey: s?.frameKey ?? '' };
+        const model = buildSite(p, d, { firm: g.firmName, lite, day: g.day }); model.group.scale.set(SITE_SCALE, 1, SITE_SCALE); model.group.position.x += (p.tile.w * (1 - SITE_SCALE)) / 2; model.group.position.z += (p.tile.h * (1 - SITE_SCALE)) / 2; applyNight(model.group, Math.max(0, (this.atmos.night - 0.25) / 0.75)); this.scene.add(model.group);
+        s = { key, model, frame: s?.frame ?? new THREE.Group(), frameKey: s?.frameKey ?? '', prog: -1 };
         if (!cur) this.scene.add(s.frame);
         this.sites.set(p.id, s);
+      }
+      if (s.model.setProgress) {
+        // a job under way: ease the model toward where the schedule really is, so work advances smoothly between days
+        const target = d?.con ? Math.min(1, d.con.daysDone / Math.max(1, d.con.daysTotal)) : 1;
+        s.prog = s.prog < 0 || Math.abs(target - s.prog) > 0.2 ? target : s.prog + (target - s.prog) * Math.min(1, this.dt * 2.2);
+        s.model.setProgress(s.prog);
       }
       if (s.frameKey !== frameKey) {
         s.frameKey = frameKey; s.frame.clear(); s.frame.position.set(p.tile.x, 0, p.tile.y);
@@ -666,6 +675,7 @@ export class Map3D {
   private miniJump(p: { x: number; y: number }) { const m = this.miniRect(); this.cam.tx = ((p.x - m.x) / m.w) * W; this.cam.tz = ((p.y - m.y) / m.h) * H; }
   private two() { const p = [...this.pointers.values()]; return p.length >= 2 ? { d: Math.hypot(p[0].x - p[1].x, p[0].y - p[1].y), a: Math.atan2(p[1].y - p[0].y, p[1].x - p[0].x) } : { d: 0, a: 0 }; }
   private down = (e: PointerEvent) => {
+    this.fly = null; this.lastInput = performance.now();
     this.canvas.setPointerCapture(e.pointerId);
     const p = this.local(e); this.pointers.set(e.pointerId, p);
     const mini = this.inMini(p), t = this.two();
@@ -698,6 +708,7 @@ export class Map3D {
     else { const q = [...this.pointers.values()][0]; this.drag = { x: q.x, y: q.y, moved: 99, pinch: 0, twist: 0, mini: false, rotate: false }; }
   };
   private wheel = (e: WheelEvent) => {
+    this.fly = null; this.lastInput = performance.now();
     e.preventDefault(); const p = this.local(e);
     this.applyCam(); const a = this.ground(p.x, p.y);
     this.cam.dist *= Math.exp(e.deltaY * 0.0015);
@@ -711,6 +722,14 @@ export class Map3D {
   zoomBy(f: number) { this.cam.dist /= f; }
   rotateBy(r: number) { this.cam.az += r; }
   tiltBy(r: number) { this.cam.pol += r; }
+  /** True while the player has a hand on the map, or had one a moment ago. */
+  busy() { return !!this.drag || performance.now() - this.lastInput < 2500; }
+  /** Ease the camera over to a site rather than jumping there. */
+  flyToParcel(id: string, dist = 5.5, seconds = 1.6) {
+    const p = this.view.game?.parcels.find((q) => q.id === id); if (!p) return;
+    const c = this.cam, td = Math.min(c.dist, dist);
+    this.fly = { t: 0, dur: seconds, fx: c.tx, fz: c.tz, fd: c.dist, tx: p.tile.x + p.tile.w / 2 + Math.cos(c.az) * td * 0.11, tz: p.tile.y + p.tile.h / 2 - Math.sin(c.az) * td * 0.11, td };
+  }
   centerTile(tx: number, ty: number, zoom?: number) { this.cam.tx = tx; this.cam.tz = ty; if (zoom) this.cam.dist = 12 / zoom; }
   focusParcel(id: string, zoom?: number) {
     const p = this.view.game?.parcels.find((q) => q.id === id); if (!p) return;
@@ -721,7 +740,7 @@ export class Map3D {
   // ----- frame -----
   private frame = (now: number) => {
     this.raf = requestAnimationFrame(this.frame);
-    const dt = Math.min(0.1, (now - this.last) / 1000); this.last = now;
+    const dt = Math.min(0.1, (now - this.last) / 1000); this.last = now; this.dt = dt;
     const { w, h } = this.size(); if (!w || !h) return;
     // cap the pixel count so a large high-density screen does not pay for effects four times over
     const lv = this.level, cap = lv === 'high' ? 4.6e6 : lv === 'medium' ? 3e6 : 2.2e6, dpr = Math.min(lv === 'low' ? 1.5 : 2, window.devicePixelRatio || 1, Math.max(1, Math.sqrt(cap / (w * h)))), t = now / 1000, c = this.cam;
@@ -736,6 +755,7 @@ export class Map3D {
       if (this.warm > 4) { this.slow = dt > 0.045 ? this.slow + dt : Math.max(0, this.slow - dt * 2); if (this.slow > 3) { this.level = lv === 'high' ? 'medium' : 'low'; this.slow = 0; this.warm = 0; this.canvas.width = 0; } }
     }
     if (!this.started) c.az = Math.sin(t * 0.05) * 0.25; // slow drift behind the title screen
+    if (this.fly) { const f = this.fly; f.t += dt; const u = Math.min(1, f.t / f.dur), k = u * u * (3 - 2 * u); c.tx = f.fx + (f.tx - f.fx) * k; c.tz = f.fz + (f.tz - f.fz) * k; c.dist = f.fd * Math.pow(f.td / f.fd, k); if (u >= 1) this.fly = null; }
     this.applyCam();
 
     // light and atmosphere follow the camera

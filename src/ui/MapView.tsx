@@ -28,6 +28,15 @@ export function MapView({ dim }: { dim?: boolean }) {
   const rev = useUI((s) => s.rev), sel = useUI((s) => s.sel), overlay = useUI((s) => s.overlay), set = useUI((s) => s.set);
   const game = useUI((s) => s.game), focusReq = useUI((s) => s.focusReq);
   useEffect(() => { if (focusReq) map.current?.centerTile(focusReq.x, focusReq.y, focusReq.z); }, [focusReq]);
+  // completion moment: ease over to the project that just opened, unless the player is in the middle of something
+  const opened = useUI((s) => s.opened);
+  useEffect(() => {
+    if (!opened) return;
+    const st = useUI.getState(), m = map.current;
+    if (st.sel || st.panel || !m) return;
+    if (m instanceof Map3D) { if (!m.busy()) m.flyToParcel(opened.parcelId); }
+    else { const p = st.game?.parcels.find((q) => q.id === opened.parcelId); if (p) m.centerTile(p.tile.x + p.tile.w / 2, p.tile.y + p.tile.h / 2); }
+  }, [opened]);
 
   useEffect(() => {
     // 3D when the device supports WebGL and the player has not chosen the simple map

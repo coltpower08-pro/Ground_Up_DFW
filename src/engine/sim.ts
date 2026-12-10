@@ -505,6 +505,7 @@ export function closeDeal(g: Game, id: string): Result {
   }
   log(g, d, `Closed on the land. ${gc!.name} breaks ground. Budget ${$(b.total)}, loan ${$(b.loan)}, equity ${$(b.equity)}.`);
   news(g, `${d.name}: land closed and construction started.`, 'good');
+  unlock(g, 'constages'); if (d.type === 'spec') unlock(g, 'tiltwall');
   return ok('Closed. Construction has started.');
 }
 

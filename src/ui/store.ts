@@ -32,6 +32,8 @@ interface UI {
   gfx: Gfx; // 3D map picture settings
   setGfx: (g: Partial<Gfx>) => void;
   focusReq: { x: number; y: number; z: number; n: number } | null;
+  /** The project that just finished construction, for the map's completion moment. */
+  opened: { parcelId: string; n: number } | null;
   focusOn: (x: number, y: number, z?: number) => void;
   start: (firmName: string, difficulty: Game['difficulty'], career: Game['career'], player: string) => void;
   resume: () => Promise<void>;
@@ -47,7 +49,7 @@ interface UI {
 let toastId = 1;
 
 export const useUI = create<UI>((set, get) => ({
-  game: null, user: null, cloudReady: false, rev: 0, paused: true, speed: 1, sel: null, panel: null, overlay: 'none', toasts: [], hasSave: !!loadGame(), focusReq: null,
+  game: null, user: null, cloudReady: false, rev: 0, paused: true, speed: 1, sel: null, panel: null, overlay: 'none', toasts: [], hasSave: !!loadGame(), focusReq: null, opened: null,
   flat: (() => { try { return localStorage.getItem('ground-up-dfw.flat') === '1' || location.hash === '#flat'; } catch { return false; } })(),
   gfx: (() => { const d: Gfx = { cycle: true, weather: true, quality: 'auto', fps: false }; try { const g = { ...d, ...JSON.parse(localStorage.getItem('ground-up-dfw.gfx') || '{}') } as Gfx; if (new URLSearchParams(location.search).get('fps') === '1') g.fps = true; return g; } catch { return d; } })(),
   setGfx: (g) => { const gfx = { ...get().gfx, ...g }; try { localStorage.setItem('ground-up-dfw.gfx', JSON.stringify(gfx)); } catch { /* not saved */ } set({ gfx }); },
@@ -85,7 +87,11 @@ export const useUI = create<UI>((set, get) => ({
     if (!g) return;
     const before = g.news.length ? g.news[0] : null;
     const m0 = S.monthOf(g.day);
+    const building = g.deals.filter((d) => d.phase === 'construction' && !d.acq);
     for (let i = 0; i < days && !g.decisions.length && !g.over; i++) S.advanceDay(g);
+    // a project that finished in this step gets its moment: a toast, and the map eases over to it
+    const opened = building.find((d) => d.phase === 'leasing' || d.phase === 'operations');
+    if (opened) { get().toast(`Ribbon cutting at ${opened.name}. ${opened.leases.length ? `${opened.leases[0].tenant} gets the keys.` : 'The leasing banner is up.'}`, 'good'); set({ opened: { parcelId: opened.parcelId, n: (get().opened?.n ?? 0) + 1 } }); }
     // surface fresh news as toasts
     const fresh = [];
     for (const n of g.news) { if (n === before) break; fresh.push(n); }
