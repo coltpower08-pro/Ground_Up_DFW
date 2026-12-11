@@ -27,7 +27,7 @@ export function MapView({ dim }: { dim?: boolean }) {
   useEffect(() => { if (!is3d || !gfx.fps) { setPerf(null); return; } const id = setInterval(() => { if (map.current instanceof Map3D) setPerf(map.current.perf()); }, 500); return () => clearInterval(id); }, [is3d, gfx.fps]);
   const rev = useUI((s) => s.rev), sel = useUI((s) => s.sel), overlay = useUI((s) => s.overlay), set = useUI((s) => s.set);
   const game = useUI((s) => s.game), focusReq = useUI((s) => s.focusReq);
-  useEffect(() => { if (focusReq) map.current?.centerTile(focusReq.x, focusReq.y, focusReq.z); }, [focusReq]);
+  useEffect(() => { if (focusReq) { const m = map.current; if (m instanceof Map3D) m.centerTile(focusReq.x, focusReq.y, focusReq.z, true); else m?.centerTile(focusReq.x, focusReq.y, focusReq.z); } }, [focusReq]);
   // completion moment: ease over to the project that just opened, unless the player is in the middle of something
   const opened = useUI((s) => s.opened);
   useEffect(() => {

@@ -600,6 +600,7 @@ function offerProspect(g: Game, d: Deal) {
     ],
   });
   unlock(g, 'nnn', 'ner', 'credit');
+  if (d.type === 'ios' || d.type === 'spec') unlock(g, 'tripgen', 'atgrade');
 }
 
 function signLease(g: Game, d: Deal) {

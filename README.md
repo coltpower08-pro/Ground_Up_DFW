@@ -57,6 +57,10 @@ Close-up detail uses Kenney's CC0 kits (`public/models/`, credits in `CREDITS.tx
 
 The far view never uses these models. A ring around the camera target hands the built-in shapes over to kit models with a dithered blend (`src/render/fade.ts`), so nothing pops as you pan or zoom. Street furniture and corner retail are laid out from the road network in `src/render/streets.ts`, which also owns the traffic-signal cycle.
 
+### Motion
+
+Everything that moves on the map is plain TypeScript with its own tests, and `src/render/map3d.ts` only draws it: traffic on a lane graph built from the road network (`src/render/traffic.ts`), trains, crossing gates and planes (`src/render/life.ts`), and the eased camera (`src/render/camera.ts`). In the browser console, `__map3d.debugTraffic(x, z)` reports vehicle counts, the nearest rail crossing and where the trains are, and `__map3d.pose()` reports where the camera is and where it is heading.
+
 ## Costs
 
 The Firebase free (Spark) plan covers family and small-group play: 10 GB of hosting storage, about 360 MB of downloads a day (a first visit downloads about 1.0 MB, measured on a cold cache with `tests/qa/live-smoke.mjs`; later visits use the cache), and 50,000 database reads and 20,000 writes a day. GitHub Actions is free for this amount of use.

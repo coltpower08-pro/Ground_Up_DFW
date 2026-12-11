@@ -17,6 +17,9 @@ import { AIRPORTS, CITIES, FLOOD, GROUND, H, INTERMODALS, LAKES, RAILS, RIVERS, 
 import { NIGHT, RING, fade, fadeOutCopy, fadeOverride, mark } from './fade';
 import { GLOW, GLOW_RED, applyNight, buildSite, canvasTex, mat, siteKey, siteTex, type SiteModel } from './sites3d';
 import { inCorner, signalFor, signalPhase, streets, type Signal } from './streets';
+import { RAMP, Traffic, density, graph, type SiteSpot } from './traffic';
+import { Rig } from './camera';
+import { CAR_GAP, RUNWAYS, TURN, flight, gatesDown, runTrain, strip, type Fix, type Strip, type Train } from './life';
 
 export type Quality = 'auto' | 'high' | 'medium' | 'low';
 export interface Gfx { cycle: boolean; weather: boolean; quality: Quality; fps?: boolean }
@@ -29,6 +32,14 @@ const SITE_SCALE = 0.9, FI = 0.042;
 /** Street furniture: pole heights, how far a light's arm reaches over the road, how far a signal pole stands from the centre of its intersection, and which way the kit models face as drawn. */
 const LIGHT_H = 0.085, LIGHT_ARM = 0.024, LIGHT_TURN = Math.PI, SIG_H = 0.07, SIG_OFF = 0.05, SIG_TURN = 0, KIT_FRONT = Math.PI;
 const SIG_COL = [new THREE.Color(0.25, 2.6, 0.55), new THREE.Color(2.8, 2.0, 0.2), new THREE.Color(3.2, 0.28, 0.2)];
+/** Write a box's transform straight into an instance buffer: position, heading about the vertical, and size. Nothing is allocated. */
+function setBox(arr: ArrayLike<number> & { [i: number]: number }, i: number, x: number, y: number, z: number, sin: number, cos: number, sx: number, sy: number, sz: number) {
+  const o = i * 16;
+  arr[o] = cos * sx; arr[o + 1] = 0; arr[o + 2] = -sin * sx; arr[o + 3] = 0;
+  arr[o + 4] = 0; arr[o + 5] = sy; arr[o + 6] = 0; arr[o + 7] = 0;
+  arr[o + 8] = sin * sz; arr[o + 9] = 0; arr[o + 10] = cos * sz; arr[o + 11] = 0;
+  arr[o + 12] = x; arr[o + 13] = y; arr[o + 14] = z; arr[o + 15] = 1;
+}
 const UNIT = new THREE.BoxGeometry(1, 1, 1);
 const FLAT = new THREE.PlaneGeometry(1, 1).rotateX(-Math.PI / 2);
 
@@ -98,9 +109,8 @@ function paintGround(wpx: number): HTMLCanvasElement {
   for (const l of LAKES) { c.beginPath(); for (let i = 0; i <= 28; i++) { const a = (i / 28) * Math.PI * 2, wob = 1 + 0.12 * Math.sin((i % 28) * 2.3 + l.x); const x = (l.x + Math.cos(a) * l.rx * wob) * s, y = (l.y + Math.sin(a) * l.ry * wob) * s; if (i) c.lineTo(x, y); else c.moveTo(x, y); } c.fillStyle = '#6fa2b5'; c.fill(); c.strokeStyle = '#cdbf94'; c.lineWidth = s * 0.14; c.stroke(); }
   for (const a of AIRPORTS) {
     c.fillStyle = '#b3ad9f'; c.fillRect(a.x * s, a.y * s, a.w * s, a.h * s);
-    const n = Math.max(1, Math.round(a.w));
-    for (let i = 0; i < n; i++) { const rx = (a.x + 0.3 + i * (a.w / n)) * s; c.fillStyle = '#5d5b57'; c.fillRect(rx, (a.y + 0.12) * s, s * 0.2, (a.h - 0.24) * s); c.strokeStyle = '#f1ecdc'; c.lineWidth = 2; c.setLineDash([s * 0.12, s * 0.1]); c.beginPath(); c.moveTo(rx + s * 0.1, (a.y + 0.2) * s); c.lineTo(rx + s * 0.1, (a.y + a.h - 0.2) * s); c.stroke(); c.setLineDash([]); }
-    c.fillStyle = '#8f8a80'; c.fillRect((a.x + a.w * 0.5 - 0.1) * s, (a.y + a.h * 0.4) * s, s * 0.2, s * 0.25);
+    const rw = RUNWAYS[a.name]; if (!rw) continue;
+    c.fillStyle = '#9d988d'; c.fillRect((a.x + rw.gate[0] - 0.45) * s, (a.y + rw.gate[1] - 0.14) * s, s * 0.9, s * 0.2); // apron
   }
   return cv;
 }
@@ -149,16 +159,16 @@ export class Map3D {
   private towerGlass: THREE.MeshStandardMaterial[] = [];
   private labels: HTMLCanvasElement;
   private lc: CanvasRenderingContext2D;
-  private cam = { tx: W / 2, tz: H / 2, dist: 105, az: 0, pol: 0.62 };
+  private rig = new Rig(W, H, { tx: W / 2, tz: H / 2, dist: 105, az: 0, pol: 0.62 });
+  private get cam() { return this.rig.cam; }
   private view: View = { game: null, selParcel: null, overlay: 'none', visible: new Set(), pulse: null };
   private raf = 0;
   private hover: string | null = null;
   private pointers = new Map<number, { x: number; y: number }>();
-  private drag: { x: number; y: number; moved: number; pinch: number; twist: number; mini: boolean; rotate: boolean } | null = null;
+  private drag: { x: number; y: number; moved: number; pinch: number; twist: number; mini: boolean; rotate: boolean; at: number } | null = null;
   private sites = new Map<string, { key: string; model: SiteModel; frame: THREE.Group; frameKey: string; prog: number; p: Parcel }>();
   private siteRev = 0; // bumped when a site that kit models can stand in for appears or goes
   private dt = 0.016;
-  private fly: { t: number; dur: number; fx: number; fz: number; fd: number; tx: number; tz: number; td: number } | null = null;
   private lastInput = 0;
   private near: THREE.Object3D[] = []; // scenery hidden when far away
   // close-up detail: kit models stand in for the simple shapes in the few tiles around the camera
@@ -174,11 +184,11 @@ export class Map3D {
   private treeMats: THREE.MeshStandardMaterial[] = []; private groundMat: THREE.MeshStandardMaterial | null = null;
   private season = 2;
   private flood!: THREE.InstancedMesh;
-  private trucks: { road: number; t: number; speed: number; dir: 1 | -1 }[] = [];
+  // traffic: a simulation on the lane graph (traffic.ts), drawn as instanced boxes with kit cars close up
+  private traffic!: Traffic; private trafficIdle = 0; private spotDay = -1; private spotKey = '';
+  private seenX = 0; private seenZ = 0; private rush = 0; private moveMs = 0; private rampMat: THREE.MeshStandardMaterial | null = null;
   private truckBody!: THREE.InstancedMesh; private truckCab!: THREE.InstancedMesh;
-  private roadLen: { seg: number[]; total: number }[] = [];
-  /** Everything vehicles drive on: the named freeways and highways, then the long surface arterials. */
-  private paths: { kind: 'interstate' | 'highway' | 'arterial'; pts: XY[] }[] = [];
+  private static readonly VEH = 1500;
   private mini: HTMLCanvasElement | null = null;
   private ray = new THREE.Raycaster();
   private plane = new THREE.Plane(new THREE.Vector3(0, 1, 0), 0);
@@ -244,12 +254,22 @@ export class Map3D {
   /** Frame rate (averaged over the last half second), draw calls and triangles in the last frame, and the quality tier in use. */
 /** For checking the street layer: totals, and the shopping corner and signal nearest a tile. */
   debugStreets(x: number, z: number) { const st = streets(), by = <T extends { x: number; z: number }>(l: T[]) => l.reduce((a, b) => (Math.hypot(b.x - x, b.z - z) < Math.hypot(a.x - x, a.z - z) ? b : a)); return { signals: st.signals.length, lights: st.lights.length, corners: st.corners.length, corner: by(st.corners), signal: by(st.signals) }; }
-  perf() { return { fps: this.fpsNow, calls: this.callsNow, tris: this.trisNow, level: this.level, dist: this.cam.dist }; }
+  /** For checking the traffic: how many vehicles are out, the rail crossing nearest a tile, and where the trains are. Give a train and a distance to put it there. */
+  debugTraffic(x: number, z: number, train?: number, d?: number) {
+    const tr = this.traffic, xs = tr.g.crossings;
+    if (train !== undefined && d !== undefined && this.trains[train]) { const t = this.trains[train]; t.d = d; t.hold = 0; t.next = t.stops.findIndex((sd) => sd > d + 0.05); }
+    let trucks = 0, stopped = 0, seen = 0; for (let i = 0; i < tr.cap; i++) if (tr.on[i]) { if (tr.truck[i]) trucks++; if (tr.full[i]) { seen++; if (tr.v[i] < 0.01) stopped++; } }
+    let best = -1; for (let i = 0; i < xs.length; i++) if (best < 0 || Math.hypot(xs[i].x - x, xs[i].z - z) < Math.hypot(xs[best].x - x, xs[best].z - z)) best = i;
+    return { active: tr.active, target: tr.target, trucks, seen, stopped, arrivals: tr.arrivals, sites: this.spotKey, inbound: (() => { const o: number[][] = []; for (let i = 0; i < tr.cap; i++) if (tr.on[i] && (tr.goal[i] >= 0 || tr.parked[i])) o.push([+tr.x[i].toFixed(2), +tr.z[i].toFixed(2), +tr.v[i].toFixed(2), tr.g.kind[tr.link[i]], tr.parked[i], tr.full[i]]); return o; })(), crossings: xs.length, crossing: best >= 0 ? { ...xs[best], train: this.trainOf[xs[best].rail], closed: tr.closed[best] } : null, trains: this.trains.map((t) => ({ rail: t.rail, d: +t.d.toFixed(2), v: +t.v.toFixed(3), hold: +t.hold.toFixed(1), stops: t.stops.map((q) => +q.toFixed(1)), total: +t.total.toFixed(1), cars: t.cars })), planes: this.planes.map((q) => ({ x: +q.g.position.x.toFixed(2), y: +q.g.position.y.toFixed(2), z: +q.g.position.z.toFixed(2), vis: q.g.visible })) };
+  }
+  perf() { return { fps: this.fpsNow, calls: this.callsNow, tris: this.trisNow, level: this.level, dist: this.cam.dist, moveMs: this.moveMs }; }
+  /** Where the camera is, where it is heading, and whether it is still on its way. */
+  pose() { return { ...this.rig.cam, goal: { ...this.rig.goal }, moving: this.rig.moving, flying: this.rig.flying }; }
   setView(v: Partial<View>) {
     const first = !this.view.game && !!v.game;
     Object.assign(this.view, v);
-    if (first) { this.started = true; this.focusParcel('bluemound', 1); }
-    if (v.game === null) { this.started = false; this.cam = { tx: W / 2, tz: H / 2 + 4, dist: 95, az: 0, pol: 0.75 }; }
+    if (first) { this.started = true; this.focusParcel('bluemound', 1, true); }
+    if (v.game === null) { this.started = false; this.rig.snap({ tx: W / 2, tz: H / 2 + 4, dist: 95, az: 0, pol: 0.75 }); }
   }
 
   // ----- world building -----
@@ -382,7 +402,7 @@ export class Map3D {
         if (hash(x, y, 55) < 0.07) { const bx = x + 0.3 + hash(x, y, 56) * 0.4, bz = y + 0.3 + hash(x, y, 57) * 0.4; put('house', [bx, 0, bz, 0.12, 0.05, 0.08, 0, '#9c3b2e']); put('roof', [bx, 0.05, bz, 0.135, 0.035, 0.095, 0, '#d9d4c8']); put('silo', [bx + 0.1, 0, bz, 0.035, 0.09, 0.035, 0, '#c9ccd0']); put('house', [bx - 0.14, 0, bz + 0.06, 0.07, 0.03, 0.05, 0, '#efe6d4']); put('roof', [bx - 0.14, 0.03, bz + 0.06, 0.08, 0.022, 0.058, 0, '#6f5a4a']); }
       }
     }
-    for (const a of AIRPORTS) { put('ware', [a.x + a.w / 2, 0, a.y + a.h * 0.52, 0.5 * Math.min(1.6, a.w), 0.07, 0.16, 0, '#dfe4e6']); put('tower', [a.x + a.w / 2 + 0.2, 0, a.y + a.h * 0.42, 0.05, 0.3, 0.05, 0, '#d9d2c2']); }
+    for (const a of AIRPORTS) { const rw = RUNWAYS[a.name], tx = a.x + (rw ? rw.gate[0] : a.w / 2), tz = a.y + (rw ? rw.gate[1] - 0.24 : a.h * 0.52); put('ware', [tx, 0, tz, 0.5 * Math.min(1.6, a.w), 0.07, 0.16, 0, '#dfe4e6']); put('tower', [tx + 0.2, 0, tz - 0.14, 0.05, 0.3, 0.05, 0, '#d9d2c2']); }
     INTERMODALS.forEach(([ix, iy], n) => { for (let i = 0; i < 60; i++) { const lv = i % 3; put('box', [ix - 0.6 + (Math.floor(i / 3) % 5) * 0.2, lv * 0.03, iy - 0.8 + Math.floor(i / 15) * 0.1, 0.14, 0.03, 0.035, 0, ['#c9502f', '#3f6f8f', '#e0b23f', '#5c8a5a', '#7d4b8f', '#d9d4c8'][Math.floor(hash(i, n, 7) * 6)]]); } put('box', [ix, 0, iy - 0.2, 1.1, 0.012, 0.02, 0, '#d9a520']); put('box', [ix - 0.5, 0, iy - 0.2, 0.02, 0.2, 0.02, 0, '#d9a520']); put('box', [ix + 0.5, 0, iy - 0.2, 0.02, 0.2, 0.02, 0, '#d9a520']); put('box', [ix, 0.2, iy - 0.2, 1.1, 0.02, 0.03, 0, '#d9a520']); });
 
     // trees crowd the river banks and lake shores
@@ -478,10 +498,10 @@ export class Map3D {
       const windows = g === 'shop' || g === 'mid' || g === 'tower';
       this.detail[g] = kit[g].map((m) => {
         // every kit model draws only inside the detail ring, which is how it fades in rather than popping
-        if (g !== 'car') for (const mt of m.mat) fade(mt, 'in', windows);
+        for (const mt of m.mat) fade(mt, 'in', windows);
         const im = new THREE.InstancedMesh(m.geo, m.mat, CAP[g]);
         im.count = 0; im.frustumCulled = false; im.castShadow = g !== 'light' && g !== 'signal'; im.receiveShadow = true; im.visible = false;
-        if (g !== 'car') mark(im, 'in');
+        mark(im, 'in');
         if (g === 'car' || g === 'house') for (let i = 0; i < CAP[g]; i++) im.setColorAt(i, col.set(TINT[Math.floor(hash(i, m.geo.id, 7) * TINT.length)]));
         this.scene.add(im);
         return im;
@@ -599,47 +619,84 @@ export class Map3D {
   }
 
   private buildTraffic() {
-    this.paths = [...ROADS, ...roadNet().segs.filter((sg) => sg.cls === 'arterial' && Math.abs(sg.b[0] - sg.a[0]) + Math.abs(sg.b[1] - sg.a[1]) >= 6).map((sg) => ({ kind: 'arterial' as const, pts: [sg.a, sg.b] }))];
-    this.roadLen = this.paths.map((r) => { const seg = r.pts.slice(1).map((p, i) => Math.hypot(p[0] - r.pts[i][0], p[1] - r.pts[i][1])); return { seg, total: seg.reduce((a, b) => a + b, 0) }; });
-    this.paths.forEach((r, i) => { if (r.kind === 'arterial') return; const n = Math.max(3, Math.round(this.roadLen[i].total / 4)); for (let k = 0; k < n; k++) this.trucks.push({ road: i, t: hash(i, k, 3), speed: (0.35 + hash(i, k, 5) * 0.3) / this.roadLen[i].total, dir: k % 2 ? 1 : -1 }); });
-    const n = this.trucks.length, col = new THREE.Color();
-    this.truckBody = new THREE.InstancedMesh(UNIT, mat('#ffffff'), n); this.truckCab = new THREE.InstancedMesh(UNIT, mat('#ffffff'), n);
-    for (let i = 0; i < n; i++) { this.truckBody.setColorAt(i, col.set(['#f4f1ea', '#f4f1ea', '#c9502f', '#3f6f8f', '#e0b23f', '#e8e4da'][i % 6])); this.truckCab.setColorAt(i, col.set(['#b3402e', '#2f5f8a', '#f0efe9', '#3d7a52', '#1f2327'][i % 5])); }
-    this.truckBody.castShadow = this.truckCab.castShadow = true; this.truckBody.frustumCulled = this.truckCab.frustumCulled = false;
-    this.scene.add(this.truckBody, this.truckCab);
-  }
-  private cars: { road: number; t: number; speed: number; dir: 1 | -1; lane: number }[] = [];
-  private carBody!: THREE.InstancedMesh; private carTop!: THREE.InstancedMesh; private headLights!: THREE.InstancedMesh; private tailLights!: THREE.InstancedMesh;
-  private trains: { rail: number; d: number; speed: number; seg: number[]; total: number }[] = [];
-  private trainMesh!: THREE.InstancedMesh;
-  private planes: { g: THREE.Group; x: number; z0: number; z1: number; ph: number }[] = [];
-  private boats: { g: THREE.Group; x: number; z: number; rx: number; rz: number; ph: number; sp: number }[] = [];
-  private static readonly TRAIN_LEN = 16;
+    const g = graph(), N = Map3D.VEH, col = new THREE.Color();
+    this.traffic = new Traffic(N, 7); this.traffic.fill(Math.round(N * 0.6));
+    // the exit and entrance ramps the traffic uses, as pavement
+    const ramps: THREE.BufferGeometry[] = [];
+    for (let l = 0; l < g.staticLinks; l++) if (g.kind[l] === RAMP) { const pts: XY[] = []; for (let k = 0; k < g.pn[l]; k++) pts.push([g.px[g.ps[l] + k], g.pz[g.ps[l] + k]]); ramps.push(ribbon(pts, 0.032, 0.0171)); }
+    if (ramps.length) { const rm = (this.rampMat = new THREE.MeshStandardMaterial({ color: '#6d6b66', roughness: 0.95 })), m = new THREE.Mesh(mergeGeometries(ramps), rm); m.receiveShadow = true; this.scene.add(m); this.near.push(m); }
 
-  /** Cars, trains, planes and sailboats: the things that move without the player doing anything. */
+    const CARC = ['#f4f1ea', '#b3402e', '#3d4248', '#2f5f8a', '#c9c5bb', '#1f2326', '#8a9198', '#e8e4da', '#7a1f1a', '#d9d4c8'], BODY = ['#f4f1ea', '#f4f1ea', '#c9502f', '#3f6f8f', '#e0b23f', '#e8e4da'], CAB = ['#b3402e', '#2f5f8a', '#d98a2b', '#3d7a52', '#1f2327'];
+    // the box cars give way to kit cars inside the detail ring, like the rest of the far-view shapes
+    this.carBody = mark(new THREE.InstancedMesh(UNIT, fade(mat('#ffffff', { rough: 0.4, metal: 0.3 }).clone(), 'out'), N), 'out'); this.carTop = mark(new THREE.InstancedMesh(UNIT, fade(mat('#1d2a33', { rough: 0.15, metal: 0.5 }).clone(), 'out'), N), 'out');
+    this.truckBody = new THREE.InstancedMesh(UNIT, mat('#ffffff'), N); this.truckCab = new THREE.InstancedMesh(UNIT, mat('#ffffff'), N);
+    // colours belong to the vehicle, not the slot it is drawn in, so they are written with the transforms each frame from these palettes
+    const pal = (list: string[]) => { const a = new Float32Array(list.length * 3); list.forEach((c, i) => { col.set(c); a[i * 3] = col.r; a[i * 3 + 1] = col.g; a[i * 3 + 2] = col.b; }); return a; };
+    this.carPal = pal(CARC); this.bodyPal = pal(BODY); this.cabPal = pal(CAB);
+    for (const im of [this.carBody, this.truckBody, this.truckCab]) { im.setColorAt(0, col.set('#ffffff')); im.castShadow = true; }
+    this.headLights = new THREE.InstancedMesh(UNIT, GLOW, N); this.tailLights = new THREE.InstancedMesh(UNIT, GLOW_RED, N);
+    for (const m of [this.carBody, this.carTop, this.truckBody, this.truckCab, this.headLights, this.tailLights]) { m.frustumCulled = false; m.count = 0; this.scene.add(m); }
+  }
+  private carPal!: Float32Array; private bodyPal!: Float32Array; private cabPal!: Float32Array;
+  private carBody!: THREE.InstancedMesh; private carTop!: THREE.InstancedMesh; private headLights!: THREE.InstancedMesh; private tailLights!: THREE.InstancedMesh;
+  private trains: (Train & { seg: number[] })[] = [];
+  private trainMesh!: THREE.InstancedMesh; private trainOf = new Int16Array(RAILS.length).fill(-1);
+  private gates!: THREE.InstancedMesh; private gateLamps!: THREE.InstancedMesh; private gateUp = new Float32Array(1);
+  private planes: { g: THREE.Group; s: Strip; ph: number; h: number }[] = []; private fix: Fix = { x: 0, y: 0, z: 0, hx: 0, hz: 1, pitch: 0, vis: false };
+  private boats: { g: THREE.Group; x: number; z: number; rx: number; rz: number; ph: number; sp: number }[] = [];
+  private static readonly TRAIN_LEN = 18;
+
+  /** Trains, planes and sailboats: the things that move without the player doing anything. */
   private buildLife() {
     const col = new THREE.Color();
-    this.paths.forEach((r, i) => { const n = Math.round(this.roadLen[i].total * (r.kind === 'interstate' ? 2.2 : r.kind === 'highway' ? 1.3 : i < ROADS.length ? 0.7 : 0.45)); for (let k = 0; k < n; k++) this.cars.push({ road: i, t: hash(i, k, 13), speed: (0.5 + hash(i, k, 15) * 0.45) * (r.kind === 'arterial' ? 0.6 : 1) / this.roadLen[i].total, dir: k % 2 ? 1 : -1, lane: r.kind === 'interstate' ? 0.028 + (k % 3 === 0 ? 0.03 : 0) : r.kind === 'highway' ? 0.035 : 0.02 }); });
-    const n = this.cars.length, CARC = ['#f4f1ea', '#b3402e', '#3d4248', '#2f5f8a', '#c9c5bb', '#1f2326', '#8a9198', '#e8e4da', '#7a1f1a', '#d9d4c8'];
-    this.carBody = new THREE.InstancedMesh(UNIT, mat('#ffffff', { rough: 0.4, metal: 0.3 }), n); this.carTop = new THREE.InstancedMesh(UNIT, mat('#1d2a33', { rough: 0.15, metal: 0.5 }), n);
-    for (let i = 0; i < n; i++) this.carBody.setColorAt(i, col.set(CARC[Math.floor(hash(i, 3, 17) * CARC.length)]));
-    const lights = n + this.trucks.length;
-    this.headLights = new THREE.InstancedMesh(UNIT, GLOW, lights); this.tailLights = new THREE.InstancedMesh(UNIT, GLOW_RED, lights);
-    for (const m of [this.carBody, this.carTop, this.headLights, this.tailLights]) { m.frustumCulled = false; this.scene.add(m); }
-    this.carBody.castShadow = true;
-
-    RAILS.forEach((r, i) => { const seg = r.slice(1).map((p, k) => Math.hypot(p[0] - r[k][0], p[1] - r[k][1])), total = seg.reduce((a, b) => a + b, 0); if (total > 14) this.trains.push({ rail: i, d: hash(i, 1, 19) * total, speed: 0.22 + hash(i, 2, 19) * 0.1, seg, total }); });
+    // one train to a line, with a stop wherever the line passes an intermodal yard
+    RAILS.forEach((r, i) => {
+      const seg = r.slice(1).map((p, k) => Math.hypot(p[0] - r[k][0], p[1] - r[k][1])), total = seg.reduce((a, b) => a + b, 0); if (total <= 14) return;
+      const stops: number[] = [];
+      for (const [ix, iz] of INTERMODALS) { let best = 9, at = 0, acc = 0; for (let k = 0; k < seg.length; k++) { const ax = r[k][0], az = r[k][1], dx = r[k + 1][0] - ax, dz = r[k + 1][1] - az, f = Math.max(0, Math.min(1, ((ix - ax) * dx + (iz - az) * dz) / (seg[k] * seg[k] || 1))), d = Math.hypot(ax + dx * f - ix, az + dz * f - iz); if (d < best) { best = d; at = acc + seg[k] * f; } acc += seg[k]; } if (best < 1.6) stops.push(at + 0.5); }
+      stops.sort((a, b) => a - b);
+      this.trainOf[i] = this.trains.length;
+      this.trains.push({ rail: i, d: hash(i, 1, 19) * total, v: 0.2, hold: 0, next: 0, stops, seg, total, cars: 10 + Math.floor(hash(i, 3, 19) * 9) });
+    });
+    for (const tr of this.trains) tr.next = tr.stops.findIndex((sd) => sd > tr.d + 0.5);
     const L = Map3D.TRAIN_LEN, TR = ['#7a4a2e', '#5c6166', '#8a2f25', '#3f5f4a', '#c9a23a', '#4a4f55', '#2f4f6f'];
-    this.trainMesh = new THREE.InstancedMesh(UNIT, mat('#ffffff', { rough: 0.6 }), this.trains.length * L);
+    this.trainMesh = new THREE.InstancedMesh(UNIT, mat('#ffffff', { rough: 0.6 }), Math.max(1, this.trains.length * L));
     for (let i = 0; i < this.trains.length * L; i++) this.trainMesh.setColorAt(i, col.set(i % L < 2 ? '#e0762b' : TR[Math.floor(hash(i, 5, 21) * TR.length)]));
     this.trainMesh.castShadow = true; this.trainMesh.frustumCulled = false; this.scene.add(this.trainMesh);
+    // crossing gates: two posts and two arms a crossing, with a pair of red lamps that flash while a train is near
+    const G = 28;
+    this.gates = new THREE.InstancedMesh(UNIT, mat('#ffffff', { rough: 0.6 }), G * 4); this.gateLamps = new THREE.InstancedMesh(UNIT, new THREE.MeshBasicMaterial({ color: new THREE.Color(3.2, 0.25, 0.2), fog: false }), G * 2);
+    for (let i = 0; i < G * 4; i++) this.gates.setColorAt(i, col.set(i % 2 ? '#e9e4d8' : '#5a6066'));
+    for (const im of [this.gates, this.gateLamps]) { im.count = 0; im.frustumCulled = false; this.scene.add(im); }
+    this.gateUp = new Float32Array(Math.max(1, graph().crossings.length)).fill(1);
 
     AIRPORTS.forEach((a, i) => {
-      const g = new THREE.Group(), white = mat('#f4f5f6', { rough: 0.35, metal: 0.2 }), add = (w: number, h: number, d: number, x: number, y: number, z: number, m = white) => { const b = new THREE.Mesh(UNIT, m); b.scale.set(w, h, d); b.position.set(x, y, z); b.castShadow = true; g.add(b); };
-      add(0.022, 0.022, 0.17, 0, 0, 0); add(0.18, 0.004, 0.032, 0, -0.002, 0.005); add(0.06, 0.004, 0.02, 0, 0.004, 0.075); add(0.004, 0.03, 0.026, 0, 0.018, 0.075, mat(['#2f5f8a', '#b3402e', '#e0762b'][i % 3])); add(0.012, 0.012, 0.03, 0.045, -0.01, 0); add(0.012, 0.012, 0.03, -0.045, -0.01, 0);
-      this.scene.add(g); this.planes.push({ g, x: a.x + 0.4, z0: a.y + a.h - 0.16, z1: a.y + 0.16, ph: i * 13 });
-      // a few more parked at the terminal
-      for (let k = 0; k < Math.round(a.w * 2); k++) { const p = g.clone(); p.position.set(a.x + a.w / 2 - 0.25 + k * 0.22, 0.03, a.y + a.h * 0.52 + 0.2); p.rotation.y = Math.PI; this.scene.add(p); }
+      const rw = RUNWAYS[a.name]; if (!rw) return;
+      const th = (rw.hdg * Math.PI) / 180, ux = Math.sin(th), uz = -Math.cos(th);
+      // the runways and taxiways are pavement of their own, laid on the real compass heading
+      const taxi: THREE.BufferGeometry[] = [];
+      for (const [rx, rz, len] of rw.strips) {
+        const cv = document.createElement('canvas'), PX = 200; cv.width = 48; cv.height = Math.round(len * PX);
+        const c = cv.getContext('2d')!, hh = cv.height;
+        c.fillStyle = '#4c4b48'; c.fillRect(0, 0, 48, hh);
+        c.fillStyle = '#e9e5d8'; c.fillRect(2, 0, 1.5, hh); c.fillRect(44.5, 0, 1.5, hh);
+        for (let y = 46; y < hh - 46; y += 26) c.fillRect(23, y, 2, 13); // centre line
+        for (const y0 of [6, hh - 30]) for (let k = 0; k < 6; k++) c.fillRect(7 + k * 6.2, y0, 3, 24); // the bars at each threshold
+        for (const y0 of [58, hh - 76]) { c.fillRect(11, y0, 6, 18); c.fillRect(31, y0, 6, 18); } // touchdown marks
+        const tex = new THREE.CanvasTexture(cv); tex.colorSpace = THREE.SRGBColorSpace; tex.anisotropy = 8;
+        const m = new THREE.Mesh(new THREE.PlaneGeometry(0.15, len).rotateX(-Math.PI / 2), new THREE.MeshStandardMaterial({ map: tex, roughness: 0.92, polygonOffset: true, polygonOffsetFactor: -2, polygonOffsetUnits: -2 }));
+        m.position.set(a.x + rx, 0.006, a.y + rz); m.rotation.y = -th; m.receiveShadow = true; this.scene.add(m);
+        taxi.push(ribbon([[a.x + rx + ux * len * 0.32, a.y + rz + uz * len * 0.32], [a.x + rw.gate[0], a.y + rw.gate[1]], [a.x + rx - ux * len * 0.44, a.y + rz - uz * len * 0.44]], 0.055, 0.0045));
+      }
+      const tm = new THREE.Mesh(mergeGeometries(taxi), new THREE.MeshStandardMaterial({ color: '#7d7a73', roughness: 0.95, polygonOffset: true, polygonOffsetFactor: -1, polygonOffsetUnits: -1 })); tm.receiveShadow = true; this.scene.add(tm);
+      rw.strips.forEach(([rx, rz, len], k) => {
+        const g = new THREE.Group(), white = mat('#f4f5f6', { rough: 0.35, metal: 0.2 }), add = (w: number, h: number, d: number, x: number, y: number, z: number, m = white) => { const b = new THREE.Mesh(UNIT, m); b.scale.set(w, h, d); b.position.set(x, y, z); b.castShadow = true; g.add(b); };
+        add(0.022, 0.022, 0.17, 0, 0, 0); add(0.18, 0.004, 0.032, 0, -0.002, 0.005); add(0.06, 0.004, 0.02, 0, 0.004, 0.075); add(0.004, 0.03, 0.026, 0, 0.018, 0.075, mat(['#2f5f8a', '#b3402e', '#e0762b'][(i + k) % 3])); add(0.012, 0.012, 0.03, 0.045, -0.01, 0); add(0.012, 0.012, 0.03, -0.045, -0.01, 0);
+        this.scene.add(g);
+        this.planes.push({ g, s: strip(a.x, a.y, a.name, k)!, ph: i * 13 + k * 29, h: 0 });
+        // a few more parked on the apron
+        if (k === 0) for (let q = 0; q < Math.round(a.w * 2); q++) { const p = g.clone(); p.position.set(a.x + rw.gate[0] - 0.36 + q * (0.72 / Math.max(1, Math.round(a.w * 2) - 1)), 0.03, a.y + rw.gate[1] - 0.09); p.rotation.y = Math.PI; this.scene.add(p); }
+      });
     });
 
     LAKES.forEach((l, i) => { for (let k = 0; k < Math.round(Math.min(5, l.rx * l.ry * 1.6)); k++) {
@@ -648,61 +705,129 @@ export class Map3D {
       this.boats.push({ g, x: l.x + (hash(i, k, 23) - 0.5) * l.rx * 0.7, z: l.y + (hash(i, k, 24) - 0.5) * l.ry * 0.7, rx: l.rx * 0.22, rz: l.ry * 0.22, ph: hash(i, k, 25) * 6.3, sp: (0.03 + hash(i, k, 26) * 0.03) * (k % 2 ? 1 : -1) });
     } });
   }
-  private moveLife(dt: number, t: number, near: boolean) {
-    const o = new THREE.Object3D(), night = this.atmos.night > 0.3 && near && this.cam.dist < 30;
-    this.carBody.visible = this.carTop.visible = near; this.headLights.visible = this.tailLights.visible = night;
-    if (!near) for (const im of this.detail.car ?? []) im.visible = false;
-    if (near) {
-      let li = 0;
-      const lamp = (px: number, pz: number, a: number, half: number, y: number) => {
-        if (!night) return;
-        o.rotation.set(0, a, 0);
-        o.position.set(px + Math.sin(a) * half, y, pz + Math.cos(a) * half); o.scale.set(0.02, 0.006, 0.006); o.updateMatrix(); this.headLights.setMatrixAt(li, o.matrix);
-        o.position.set(px - Math.sin(a) * half, y, pz - Math.cos(a) * half); o.scale.set(0.02, 0.005, 0.004); o.updateMatrix(); this.tailLights.setMatrixAt(li, o.matrix); li++;
-      };
-      const models = this.detailR > 0 ? this.detail.car : undefined, R = this.detailR;
-      for (const im of this.detail.car ?? []) im.count = 0;
-      this.cars.forEach((cr, i) => {
-        cr.t = (cr.t + cr.speed * dt * cr.dir + 1) % 1;
-        const [x, z, ang] = this.along(cr.road, cr.t), a = cr.dir === 1 ? ang : ang + Math.PI, px = x + Math.cos(a) * cr.lane, pz = z - Math.sin(a) * cr.lane;
-        // close to the camera a real car model takes the place of the two boxes
-        const im = models && Math.abs(px - this.cam.tx) < R && Math.abs(pz - this.cam.tz) < R ? models[i % models.length] : null, real = !!im && im.count < im.instanceMatrix.count;
-        if (real) { o.rotation.set(0, a, 0); o.position.set(px, 0.024, pz); o.scale.setScalar(0.052); o.updateMatrix(); im!.setMatrixAt(im!.count++, o.matrix); }
-        o.rotation.set(0, a, 0); o.position.set(px, 0.034, pz); o.scale.set(0.02, 0.011, 0.046); if (real) o.scale.setScalar(0); o.updateMatrix(); this.carBody.setMatrixAt(i, o.matrix);
-        o.position.set(px - Math.sin(a) * 0.003, 0.043, pz - Math.cos(a) * 0.003); o.scale.set(0.017, 0.009, 0.024); if (real) o.scale.setScalar(0); o.updateMatrix(); this.carTop.setMatrixAt(i, o.matrix);
-        lamp(px, pz, a, 0.024, 0.034);
-      });
-      if (night) this.trucks.forEach((tr) => { const [x, z, ang] = this.along(tr.road, tr.t), a = tr.dir === 1 ? ang : ang + Math.PI; lamp(x + Math.cos(a) * 0.055 + Math.sin(a) * 0.02, z - Math.sin(a) * 0.055 + Math.cos(a) * 0.02, a, 0.086, 0.04); });
-      this.carBody.instanceMatrix.needsUpdate = this.carTop.instanceMatrix.needsUpdate = true;
-      for (const im of this.detail.car ?? []) { im.visible = im.count > 0; im.instanceMatrix.needsUpdate = true; }
-      if (night) { this.headLights.count = this.tailLights.count = li; this.headLights.instanceMatrix.needsUpdate = this.tailLights.instanceMatrix.needsUpdate = true; }
+  /** Step the traffic and draw the vehicles the camera can see. */
+  private moveTraffic(dt: number, t: number, show: boolean) {
+    const tr = this.traffic, c = this.cam, lv = this.level, busy = Map3D.VEH * (lv === 'high' ? 1 : lv === 'medium' ? 0.68 : 0.4) * density(this.atmos.hour);
+    const kits = this.detail.car;
+    if (kits) for (const im of kits) im.count = 0;
+    if (!show) {
+      // too far out to see a car: keep the trips going, all over the map, at a tenth of the effort
+      this.carBody.visible = this.carTop.visible = this.truckBody.visible = this.truckCab.visible = this.headLights.visible = this.tailLights.visible = false;
+      if (kits) for (const im of kits) im.visible = false;
+      tr.target = Math.round(busy * 0.6);
+      this.trafficIdle += dt; if (this.trafficIdle >= 0.12) { tr.step(this.trafficIdle, t, c.tx, c.tz, 0, 0); this.trafficIdle = 0; }
+      this.seenX = c.tx; this.seenZ = c.tz;
+      return;
     }
-    this.trainMesh.visible = this.cam.dist < 70;
-    if (this.trainMesh.visible) {
-      const L = Map3D.TRAIN_LEN;
-      this.trains.forEach((tr, n) => {
-        tr.d = (tr.d + tr.speed * dt) % (tr.total + 3);
-        const pts = RAILS[tr.rail];
-        for (let k = 0; k < L; k++) {
-          let d = tr.d - k * 0.078, x = 0, z = 0, ang = 0, ok = d >= 0 && d <= tr.total;
-          if (ok) for (let sgi = 0; sgi < tr.seg.length; sgi++) { if (d <= tr.seg[sgi] || sgi === tr.seg.length - 1) { const f = Math.min(1, d / (tr.seg[sgi] || 1)), a = pts[sgi], b = pts[sgi + 1]; x = a[0] + (b[0] - a[0]) * f; z = a[1] + (b[1] - a[1]) * f; ang = Math.atan2(b[0] - a[0], b[1] - a[1]); break; } d -= tr.seg[sgi]; }
-          o.rotation.set(0, ang, 0); o.position.set(x, ok ? 0.04 : -1, z); o.scale.set(0.028, k < 2 ? 0.04 : 0.034, 0.07); o.updateMatrix(); this.trainMesh.setMatrixAt(n * L + k, o.matrix);
-        }
-      });
-      this.trainMesh.instanceMatrix.needsUpdate = true;
+    // The traffic gathers where the camera is looking: the closer in, the smaller the patch of city it fills, and the
+    // busier that patch is. New trips start beyond the edge of the view, unless the camera is travelling (or has just
+    // arrived somewhere empty), when nobody can tell.
+    const VR = Math.max(5.5, Math.min(46, c.dist * 1.25 + 2.5)), keep = VR + 5;
+    const x0 = Math.max(0, c.tx - keep), x1 = Math.min(W, c.tx + keep), z0 = Math.max(0, c.tz - keep), z1 = Math.min(H, c.tz + keep), share = ((x1 - x0) * (z1 - z0)) / (W * H);
+    tr.target = Math.round(busy * Math.min(1, share * 20)); // close in, two or three vehicles to the tile at the busiest; further out the same budget is spread thinner
+    const sped = Math.hypot(c.tx - this.seenX, c.tz - this.seenZ) / Math.max(1e-3, dt); this.seenX = c.tx; this.seenZ = c.tz;
+    if (sped > VR * 0.7 || tr.active < tr.target * 0.45) this.rush = 0.6; else this.rush = Math.max(0, this.rush - dt);
+    const hide = this.rush > 0 ? 0 : VR + 1;
+    tr.step(dt, t, c.tx, c.tz, VR + 2, hide, keep); if (this.rush > 0) for (let k = 0; k < 5; k++) tr.step(0, t, c.tx, c.tz, VR + 2, 0, keep);
+    const night = this.atmos.night > 0.3 && c.dist < 30, kitR = this.detailR > 0 ? this.detailR + 0.5 : 0, models = kitR > 0 ? this.detail.car : undefined;
+    const cb = this.carBody.instanceMatrix.array, ct = this.carTop.instanceMatrix.array, cc = this.carBody.instanceColor!.array, tb = this.truckBody.instanceMatrix.array, tc = this.truckCab.instanceMatrix.array, tbc = this.truckBody.instanceColor!.array, tcc = this.truckCab.instanceColor!.array;
+    const hl = this.headLights.instanceMatrix.array, tl = this.tailLights.instanceMatrix.array, CP = this.carPal, BP = this.bodyPal, KP = this.cabPal;
+    let nc = 0, nt = 0, nl = 0;
+    for (let i = 0; i < tr.cap; i++) {
+      if (!tr.on[i]) continue;
+      const x = tr.x[i], z = tr.z[i];
+      if (Math.abs(x - c.tx) > VR || Math.abs(z - c.tz) > VR) continue;
+      const h = tr.h[i], sn = Math.sin(h), cs = Math.cos(h);
+      if (tr.truck[i]) {
+        // a tractor-trailer: the position is its front bumper
+        setBox(tb, nt, x - sn * 0.095, 0.045, z - cs * 0.095, sn, cs, 0.03, 0.036, 0.13); setBox(tc, nt, x - sn * 0.016, 0.04, z - cs * 0.016, sn, cs, 0.03, 0.03, 0.032);
+        const b = (i % (BP.length / 3)) * 3, k = (i % (KP.length / 3)) * 3; tbc[nt * 3] = BP[b]; tbc[nt * 3 + 1] = BP[b + 1]; tbc[nt * 3 + 2] = BP[b + 2]; tcc[nt * 3] = KP[k]; tcc[nt * 3 + 1] = KP[k + 1]; tcc[nt * 3 + 2] = KP[k + 2];
+        nt++;
+        if (night) { setBox(hl, nl, x, 0.04, z, sn, cs, 0.022, 0.006, 0.006); setBox(tl, nl, x - sn * 0.165, 0.04, z - cs * 0.165, sn, cs, 0.022, 0.005, 0.004); nl++; }
+      } else {
+        const mx = x - sn * 0.025, mz = z - cs * 0.025;
+        setBox(cb, nc, mx, 0.034, mz, sn, cs, 0.02, 0.011, 0.046); setBox(ct, nc, mx - sn * 0.003, 0.043, mz - cs * 0.003, sn, cs, 0.017, 0.009, 0.024);
+        const p = (i % (CP.length / 3)) * 3; cc[nc * 3] = CP[p]; cc[nc * 3 + 1] = CP[p + 1]; cc[nc * 3 + 2] = CP[p + 2];
+        nc++;
+        if (night) { setBox(hl, nl, x - sn * 0.002, 0.034, z - cs * 0.002, sn, cs, 0.02, 0.006, 0.006); setBox(tl, nl, x - sn * 0.049, 0.034, z - cs * 0.049, sn, cs, 0.02, 0.005, 0.004); nl++; }
+        // close to the camera a real car model stands in; the ring decides which of the two is drawn
+        if (models && Math.abs(mx - c.tx) < kitR && Math.abs(mz - c.tz) < kitR) { const im = models[i % models.length]; if (im.count < im.instanceMatrix.count) setBox(im.instanceMatrix.array, im.count++, mx, 0.024, mz, sn, cs, 0.052, 0.052, 0.052); }
+      }
     }
+    this.carBody.count = this.carTop.count = nc; this.truckBody.count = this.truckCab.count = nt; this.headLights.count = this.tailLights.count = nl;
+    this.carBody.visible = this.carTop.visible = nc > 0; this.truckBody.visible = this.truckCab.visible = nt > 0; this.headLights.visible = this.tailLights.visible = night && nl > 0;
+    this.carBody.instanceMatrix.needsUpdate = this.carTop.instanceMatrix.needsUpdate = this.truckBody.instanceMatrix.needsUpdate = this.truckCab.instanceMatrix.needsUpdate = true;
+    this.carBody.instanceColor!.needsUpdate = this.truckBody.instanceColor!.needsUpdate = this.truckCab.instanceColor!.needsUpdate = true;
+    if (night) this.headLights.instanceMatrix.needsUpdate = this.tailLights.instanceMatrix.needsUpdate = true;
+    if (kits) for (const im of kits) { im.visible = im.count > 0; im.instanceMatrix.needsUpdate = true; }
+  }
+  /** Which of the player's sites take trucks, and how many: yards and warehouses with tenants in them. Checked once a game day. */
+  private syncSpots() {
+    const g = this.view.game; if (!g || g.day === this.spotDay) return;
+    this.spotDay = g.day;
+    const net = roadNet(), list: SiteSpot[] = [];
+    for (const d of g.deals) {
+      if ((d.type !== 'ios' && d.type !== 'spec') || (d.phase !== 'leasing' && d.phase !== 'operations')) continue;
+      const p = g.parcels.find((q) => q.id === d.parcelId), r = net.site[d.parcelId], occ = Math.min(1, d.leases.reduce((a, l) => a + l.share, 0));
+      if (!p || !r || occ <= 0.02) continue;
+      // trucks stop in the truck court of a warehouse, or out in the middle of a yard
+      const fx = d.type === 'spec' ? 0.22 + hash(p.tile.x, p.tile.y, 9) * 0.4 : 0.5, fz = d.type === 'spec' ? 0.66 : 0.56;
+      list.push({ id: d.parcelId, x: r.drive[0], z: r.drive[1], ix: p.tile.x + p.tile.w * fx, iz: p.tile.y + p.tile.h * fz, rate: (d.type === 'spec' ? 5 : 3.5) * occ * p.tile.w });
+    }
+    const key = list.map((sp) => `${sp.id}:${sp.rate.toFixed(1)}`).join('|');
+    if (key !== this.spotKey) { this.spotKey = key; this.traffic.setSites(list); }
+  }
+  private moveLife(dt: number, t: number) {
+    const o = this.o3, c = this.cam, L = Map3D.TRAIN_LEN, SP = CAR_GAP, tm = this.trainMesh.instanceMatrix.array;
+    // trains: cruise, brake on the way into an intermodal yard, stand there a while, pull out again
+    this.trainMesh.visible = c.dist < 70;
+    for (let n = 0; n < this.trains.length; n++) {
+      const tr = this.trains[n];
+      runTrain(tr, dt, 9 + hash(n, tr.next, 31) * 6);
+      if (!this.trainMesh.visible) continue;
+      const pts = RAILS[tr.rail];
+      for (let k = 0; k < L; k++) {
+        let d = tr.d - k * SP, x = 0, z = 0, sn = 0, cs = 1; const ok = k < tr.cars && d >= 0 && d <= tr.total;
+        if (ok) for (let sgi = 0; sgi < tr.seg.length; sgi++) { if (d <= tr.seg[sgi] || sgi === tr.seg.length - 1) { const f = Math.min(1, d / (tr.seg[sgi] || 1)), a = pts[sgi], b = pts[sgi + 1], sl = tr.seg[sgi] || 1; x = a[0] + (b[0] - a[0]) * f; z = a[1] + (b[1] - a[1]) * f; sn = (b[0] - a[0]) / sl; cs = (b[1] - a[1]) / sl; break; } d -= tr.seg[sgi]; }
+        setBox(tm, n * L + k, x, ok ? 0.04 : -1, z, sn, cs, 0.028, k < 2 ? 0.04 : 0.034, 0.07);
+      }
+    }
+    if (this.trainMesh.visible) this.trainMesh.instanceMatrix.needsUpdate = true;
+    // crossings: the gates come down ahead of the train and go up behind it, and the traffic is told
+    const xs = this.traffic.g.crossings, closed = this.traffic.closed, showGates = c.dist < 18;
+    let ng = 0;
+    for (let i = 0; i < xs.length; i++) {
+      const x = xs[i], ti = this.trainOf[x.rail], tr = ti >= 0 ? this.trains[ti] : null, shut = !!tr && gatesDown(tr, x.d);
+      closed[i] = shut ? 1 : 0;
+      const up = (this.gateUp[i] = Math.max(0, Math.min(1, this.gateUp[i] + (shut ? -1.4 : 0.9) * dt)));
+      if (!showGates || ng >= this.gates.instanceMatrix.count / 4 || Math.abs(x.x - c.tx) > 7 || Math.abs(x.z - c.tz) > 7) continue;
+      const th = up * 1.35, lane = 0.05, back = 0.075;
+      for (let side = -1; side <= 1; side += 2) {
+        // the gate for traffic approaching from one side stands on its right, just short of the track
+        const px = x.ns ? x.x - side * lane : x.x - side * back, pz = x.ns ? x.z - side * back : x.z + side * lane;
+        o.rotation.set(0, 0, 0); o.position.set(px, 0.022, pz); o.scale.set(0.007, 0.044, 0.007); o.updateMatrix(); this.gates.setMatrixAt(ng * 4 + (side < 0 ? 0 : 2), o.matrix);
+        const al = 0.058;
+        if (x.ns) { o.rotation.set(0, 0, side < 0 ? Math.PI - th : th); o.position.set(px + side * Math.cos(th) * al / 2, 0.036 + Math.sin(th) * al / 2, pz); o.scale.set(al, 0.005, 0.005); }
+        else { o.rotation.set(side < 0 ? -th : th, 0, 0); o.position.set(px, 0.036 + Math.sin(th) * al / 2, pz - side * Math.cos(th) * al / 2); o.scale.set(0.005, 0.005, al); }
+        o.updateMatrix(); this.gates.setMatrixAt(ng * 4 + (side < 0 ? 1 : 3), o.matrix);
+        const lit = shut && Math.floor(t * 2.5 + (side < 0 ? 0 : 1)) % 2 === 0;
+        o.rotation.set(0, 0, 0); o.position.set(px, 0.05, pz); o.scale.setScalar(lit ? 0.012 : 0); o.updateMatrix(); this.gateLamps.setMatrixAt(ng * 2 + (side < 0 ? 0 : 1), o.matrix);
+      }
+      ng++;
+    }
+    this.gates.count = ng * 4; this.gateLamps.count = ng * 2; this.gates.visible = this.gateLamps.visible = ng > 0;
+    if (ng) this.gates.instanceMatrix.needsUpdate = this.gateLamps.instanceMatrix.needsUpdate = true;
+
+    // planes: down the approach, along the runway, off to the gate, back out, and away on the same heading
     for (const p of this.planes) {
-      const sec = (t + p.ph) % 46, len = p.z0 - p.z1;
-      p.g.visible = sec < 24;
-      if (sec < 9) { const q = sec / 9; p.g.position.set(p.x, 0.035, p.z0 - len * q * q); p.g.rotation.set(0, 0, 0); }
-      else if (sec < 24) { const q = (sec - 9) / 15; p.g.position.set(p.x - q * q * 3, 0.035 + q * q * 7 + q * 0.6, p.z1 - q * 18); p.g.rotation.set(0.2, q * 0.35, -q * 0.25); }
+      const { x, y, z, hx, hz, pitch, vis } = flight((t + p.ph) % TURN, p.s, this.fix);
+      p.g.visible = vis; if (!vis) continue;
+      // the nose swings round to the way it is going rather than snapping
+      const want = Math.atan2(-hx, -hz); let dh = want - p.h; if (dh > Math.PI) dh -= 2 * Math.PI; else if (dh < -Math.PI) dh += 2 * Math.PI;
+      p.h += dh * Math.min(1, dt * 3.5);
+      p.g.position.set(x, y, z); p.g.rotation.set(pitch, p.h, 0, 'YXZ');
     }
     for (const b of this.boats) { const a = t * b.sp + b.ph; b.g.position.set(b.x + Math.cos(a) * b.rx, 0.004 + Math.sin(t * 1.3 + b.ph) * 0.0015, b.z + Math.sin(a) * b.rz); b.g.rotation.set(0, -a + (b.sp > 0 ? Math.PI : 0), Math.sin(t * 0.9 + b.ph) * 0.06); }
-  }
-  private along(i: number, t: number): [number, number, number] {
-    const r = this.paths[i], L = this.roadLen[i]; let d = t * L.total;
-    for (let s = 0; s < L.seg.length; s++) { if (d <= L.seg[s] || s === L.seg.length - 1) { const f = Math.min(1, d / (L.seg[s] || 1)), a = r.pts[s], b = r.pts[s + 1]; return [a[0] + (b[0] - a[0]) * f, a[1] + (b[1] - a[1]) * f, Math.atan2(b[0] - a[0], b[1] - a[1])]; } d -= L.seg[s]; }
-    return [r.pts[0][0], r.pts[0][1], 0];
   }
 
   /** Night lights and wet pavement. Only touches materials when the value has moved enough to see. */
@@ -721,6 +846,7 @@ export class Map3D {
     if (Math.abs(wet - this.wetApplied) > 0.02) {
       this.wetApplied = wet;
       for (const m of this.roadMats) { m.roughness = 0.95 - wet * 0.62; m.color.setScalar(1 - wet * 0.3); }
+      if (this.rampMat) { this.rampMat.roughness = 0.95 - wet * 0.62; this.rampMat.color.set('#6d6b66').multiplyScalar(1 - wet * 0.3); }
     }
   }
 
@@ -776,18 +902,17 @@ export class Map3D {
   // ----- camera and input -----
   private applyCam() {
     const c = this.cam;
-    c.tx = Math.max(0, Math.min(W, c.tx)); c.tz = Math.max(0, Math.min(H, c.tz));
-    c.dist = Math.max(1.5, Math.min(140, c.dist)); c.pol = Math.max(0.2, Math.min(1.3, c.pol));
     const s = Math.sin(c.pol) * c.dist;
     this.camera.position.set(c.tx + Math.sin(c.az) * s, Math.cos(c.pol) * c.dist, c.tz + Math.cos(c.az) * s);
     this.camera.near = Math.max(0.05, c.dist * 0.04); this.camera.far = c.dist * 14 + 80;
     this.camera.lookAt(c.tx, 0, c.tz); this.camera.updateProjectionMatrix(); this.camera.updateMatrixWorld();
   }
   private size() { const r = this.canvas.getBoundingClientRect(); return { w: r.width, h: r.height }; }
+  private ndc = new THREE.Vector2(); private hit = new THREE.Vector3();
   private ground(sx: number, sy: number): XY | null {
     const { w, h } = this.size();
-    this.ray.setFromCamera(new THREE.Vector2((sx / w) * 2 - 1, -(sy / h) * 2 + 1), this.camera);
-    const hit = this.ray.ray.intersectPlane(this.plane, new THREE.Vector3());
+    this.ray.setFromCamera(this.ndc.set((sx / w) * 2 - 1, -(sy / h) * 2 + 1), this.camera);
+    const hit = this.ray.ray.intersectPlane(this.plane, this.hit);
     return hit && hit.distanceTo(this.camera.position) < this.cam.dist * 12 ? [hit.x, hit.z] : null;
   }
   private parcelAt(sx: number, sy: number): Parcel | null {
@@ -798,69 +923,83 @@ export class Map3D {
   private local(e: PointerEvent | WheelEvent) { const r = this.canvas.getBoundingClientRect(); return { x: e.clientX - r.left, y: e.clientY - r.top }; }
   private miniRect() { const { h } = this.size(); const mw = 176, mh = Math.round((mw * H) / W); return { x: 92, y: h - 176 - mh, w: mw, h: mh }; }
   private inMini(p: { x: number; y: number }) { const m = this.miniRect(); return !!this.view.game && p.x >= m.x && p.x <= m.x + m.w && p.y >= m.y && p.y <= m.y + m.h; }
-  private miniJump(p: { x: number; y: number }) { const m = this.miniRect(); this.cam.tx = ((p.x - m.x) / m.w) * W; this.cam.tz = ((p.y - m.y) / m.h) * H; }
-  private two() { const p = [...this.pointers.values()]; return p.length >= 2 ? { d: Math.hypot(p[0].x - p[1].x, p[0].y - p[1].y), a: Math.atan2(p[1].y - p[0].y, p[1].x - p[0].x) } : { d: 0, a: 0 }; }
+  /** A click on the mini-map flies there; dragging on it leads the camera along. */
+  private miniJump(p: { x: number; y: number }, fly: boolean) { const m = this.miniRect(), x = ((p.x - m.x) / m.w) * W, z = ((p.y - m.y) / m.h) * H; if (fly) this.rig.flyTo(x, z); else this.rig.moveTo(x, z); }
+  private two() { const p = [...this.pointers.values()]; return p.length >= 2 ? { d: Math.hypot(p[0].x - p[1].x, p[0].y - p[1].y), a: Math.atan2(p[1].y - p[0].y, p[1].x - p[0].x), x: (p[0].x + p[1].x) / 2, y: (p[0].y + p[1].y) / 2 } : { d: 0, a: 0, x: 0, y: 0 }; }
   private down = (e: PointerEvent) => {
-    this.fly = null; this.lastInput = performance.now();
+    const now = performance.now(); this.rig.stop(); this.rig.held = true; this.lastInput = now;
     this.canvas.setPointerCapture(e.pointerId);
     const p = this.local(e); this.pointers.set(e.pointerId, p);
     const mini = this.inMini(p), t = this.two();
-    this.drag = { x: p.x, y: p.y, moved: mini ? 99 : 0, pinch: t.d, twist: t.a, mini, rotate: e.button === 2 || e.button === 1 || e.ctrlKey || e.shiftKey || e.altKey };
-    if (mini) this.miniJump(p);
+    this.drag = { x: t.d ? t.x : p.x, y: t.d ? t.y : p.y, moved: mini || t.d ? 99 : 0, pinch: t.d, twist: t.a, mini, rotate: e.button === 2 || e.button === 1 || e.ctrlKey || e.shiftKey || e.altKey, at: now };
+    if (mini) this.miniJump(p, true);
   };
   private move = (e: PointerEvent) => {
-    const p = this.local(e);
+    const p = this.local(e), now = performance.now();
     if (this.pointers.has(e.pointerId)) this.pointers.set(e.pointerId, p);
-    const d = this.drag;
-    if (d?.mini) { this.miniJump(p); return; }
+    const d = this.drag, rig = this.rig;
+    if (d?.mini) { if (Math.abs(p.x - d.x) + Math.abs(p.y - d.y) > 3) { d.x = p.x; d.y = p.y; this.miniJump(p, false); } return; }
     if (d && this.pointers.size >= 2) {
+      // two fingers: the ground under their midpoint stays there while they spread, twist and slide
       const t = this.two();
-      if (d.pinch > 0 && t.d > 0) { this.cam.dist *= d.pinch / t.d; let da = t.a - d.twist; if (da > Math.PI) da -= 2 * Math.PI; if (da < -Math.PI) da += 2 * Math.PI; this.cam.az -= da; }
-      d.pinch = t.d; d.twist = t.a; d.moved = 99;
+      if (d.pinch > 0 && t.d > 0) {
+        this.applyCam(); const a = this.ground(d.x, d.y);
+        let da = t.a - d.twist; if (da > Math.PI) da -= 2 * Math.PI; if (da < -Math.PI) da += 2 * Math.PI;
+        rig.pinch(d.pinch / t.d, -da);
+        this.applyCam(); const b = this.ground(t.x, t.y);
+        if (a && b) { rig.pan(a[0] - b[0], a[1] - b[1], 1); rig.pinch(1, 0); }
+      }
+      d.pinch = t.d; d.twist = t.a; d.x = t.x; d.y = t.y; d.moved = 99; d.at = now;
     } else if (d && this.pointers.size === 1) {
-      const dx = p.x - d.x, dy = p.y - d.y; d.moved += Math.abs(dx) + Math.abs(dy);
-      if (d.rotate) { this.cam.az -= dx * 0.006; this.cam.pol -= dy * 0.005; }
-      else { this.applyCam(); const a = this.ground(d.x, d.y), b = this.ground(p.x, p.y); if (a && b) { this.cam.tx += a[0] - b[0]; this.cam.tz += a[1] - b[1]; } }
-      d.x = p.x; d.y = p.y;
+      const dx = p.x - d.x, dy = p.y - d.y, sec = (now - d.at) / 1000; d.moved += Math.abs(dx) + Math.abs(dy);
+      if (d.rotate) rig.turn(-dx * 0.006, -dy * 0.005, sec);
+      else { this.applyCam(); const a = this.ground(d.x, d.y), b = this.ground(p.x, p.y); if (a && b) rig.pan(a[0] - b[0], a[1] - b[1], sec); }
+      d.x = p.x; d.y = p.y; d.at = now;
     } else {
       this.hover = this.inMini(p) ? null : this.parcelAt(p.x, p.y)?.id ?? null;
       this.canvas.style.cursor = this.hover || this.inMini(p) ? 'pointer' : 'grab';
     }
   };
   private up = (e: PointerEvent) => {
-    const p = this.local(e); this.pointers.delete(e.pointerId);
+    const p = this.local(e), now = performance.now(); this.pointers.delete(e.pointerId); this.lastInput = now;
     if (this.drag && this.drag.moved < 6 && !this.drag.rotate) this.onSelect(this.parcelAt(p.x, p.y)?.id ?? null);
-    if (this.pointers.size === 0) this.drag = null;
-    else { const q = [...this.pointers.values()][0]; this.drag = { x: q.x, y: q.y, moved: 99, pinch: 0, twist: 0, mini: false, rotate: false }; }
+    if (this.pointers.size === 0) { this.rig.release(this.drag && !this.drag.mini ? (now - this.drag.at) / 1000 : 1); this.drag = null; }
+    else { const q = [...this.pointers.values()][0]; this.drag = { x: q.x, y: q.y, moved: 99, pinch: 0, twist: 0, mini: false, rotate: false, at: now }; this.rig.pinch(1, 0); }
   };
   private wheel = (e: WheelEvent) => {
-    this.fly = null; this.lastInput = performance.now();
-    e.preventDefault(); const p = this.local(e);
-    this.applyCam(); const a = this.ground(p.x, p.y);
-    this.cam.dist *= Math.exp(e.deltaY * 0.0015);
-    this.applyCam(); const b = this.ground(p.x, p.y);
-    if (a && b) { this.cam.tx += a[0] - b[0]; this.cam.tz += a[1] - b[1]; }
+    this.lastInput = performance.now();
+    e.preventDefault(); const p = this.local(e), c = this.cam;
+    // zoom about the point under the cursor; a trackpad pinch arrives as a wheel with ctrl held, in much smaller steps
+    this.applyCam(); const a = this.ground(p.x, p.y), step = e.deltaY * (e.deltaMode === 1 ? 16 : 1) * (e.ctrlKey ? 0.011 : 0.0015);
+    this.rig.zoomAt(Math.exp(Math.max(-0.6, Math.min(0.6, step))), a ? (a[0] - c.tx) / c.dist : 0, a ? (a[1] - c.tz) / c.dist : 0);
   };
   private key = (e: KeyboardEvent) => {
     if ((e.target as HTMLElement).closest?.('input, textarea')) return;
-    if (e.key === 'q' || e.key === 'Q') this.cam.az += 0.26; else if (e.key === 'e' || e.key === 'E') this.cam.az -= 0.26;
+    if (e.key === 'q' || e.key === 'Q') this.rig.rotate(0.26); else if (e.key === 'e' || e.key === 'E') this.rig.rotate(-0.26);
   };
-  zoomBy(f: number) { this.cam.dist /= f; }
-  rotateBy(r: number) { this.cam.az += r; }
-  tiltBy(r: number) { this.cam.pol += r; }
+  zoomBy(f: number) { this.rig.zoomAt(1 / f); }
+  rotateBy(r: number) { this.rig.rotate(r); }
+  tiltBy(r: number) { this.rig.tilt(r); }
   /** True while the player has a hand on the map, or had one a moment ago. */
   busy() { return !!this.drag || performance.now() - this.lastInput < 2500; }
+  /** Where to aim so a site sits clear of the panel beside the map. */
+  private aim(p: Parcel, dist: number): XY { return [p.tile.x + p.tile.w / 2 + Math.cos(this.cam.az) * dist * 0.11, p.tile.y + p.tile.h / 2 - Math.sin(this.cam.az) * dist * 0.11]; }
   /** Ease the camera over to a site rather than jumping there. */
   flyToParcel(id: string, dist = 5.5, seconds = 1.6) {
     const p = this.view.game?.parcels.find((q) => q.id === id); if (!p) return;
-    const c = this.cam, td = Math.min(c.dist, dist);
-    this.fly = { t: 0, dur: seconds, fx: c.tx, fz: c.tz, fd: c.dist, tx: p.tile.x + p.tile.w / 2 + Math.cos(c.az) * td * 0.11, tz: p.tile.y + p.tile.h / 2 - Math.sin(c.az) * td * 0.11, td };
+    const td = Math.min(this.rig.goal.dist, dist), [x, z] = this.aim(p, td);
+    this.rig.flyTo(x, z, td, undefined, seconds);
   }
-  centerTile(tx: number, ty: number, zoom?: number) { this.cam.tx = tx; this.cam.tz = ty; if (zoom) this.cam.dist = 12 / zoom; }
-  focusParcel(id: string, zoom?: number) {
+  /** Look at a tile. Flown when ease is set (a jump the player asked for); at once otherwise (the checking scripts). */
+  centerTile(tx: number, ty: number, zoom?: number, ease = false) {
+    const dist = zoom ? 12 / zoom : this.rig.goal.dist;
+    if (ease) this.rig.flyTo(tx, ty, dist); else this.rig.snap({ tx, tz: ty, dist });
+  }
+  /** Bring a site into view: flown there, unless snap is set (the first view of a new game). */
+  focusParcel(id: string, zoom?: number, snap = false) {
     const p = this.view.game?.parcels.find((q) => q.id === id); if (!p) return;
-    if (zoom) { this.cam.dist = 6.5 / zoom; this.cam.pol = 0.95; } else if (this.cam.dist > 9) this.cam.dist = 6;
-    this.cam.tx = p.tile.x + p.tile.w / 2 + Math.cos(this.cam.az) * this.cam.dist * 0.11; this.cam.tz = p.tile.y + p.tile.h / 2 - Math.sin(this.cam.az) * this.cam.dist * 0.11;
+    const g = this.rig.goal, dist = zoom ? 6.5 / zoom : g.dist > 9 ? 6 : g.dist, pol = zoom ? 0.95 : g.pol, [x, z] = this.aim(p, dist);
+    if (snap) this.rig.snap({ tx: x, tz: z, dist, pol }); else this.rig.flyTo(x, z, dist, pol);
   }
 
   // ----- frame -----
@@ -880,8 +1019,8 @@ export class Map3D {
       this.warm += dt;
       if (this.warm > 4) { this.slow = dt > 0.045 ? this.slow + dt : Math.max(0, this.slow - dt * 2); if (this.slow > 3) { this.level = lv === 'high' ? 'medium' : 'low'; this.slow = 0; this.warm = 0; this.canvas.width = 0; } }
     }
-    if (!this.started) c.az = Math.sin(t * 0.05) * 0.25; // slow drift behind the title screen
-    if (this.fly) { const f = this.fly; f.t += dt; const u = Math.min(1, f.t / f.dur), k = u * u * (3 - 2 * u); c.tx = f.fx + (f.tx - f.fx) * k; c.tz = f.fz + (f.tz - f.fz) * k; c.dist = f.fd * Math.pow(f.td / f.fd, k); if (u >= 1) this.fly = null; }
+    if (!this.started) this.rig.goal.az = c.az = Math.sin(t * 0.05) * 0.25; // slow drift behind the title screen
+    this.rig.step(dt);
     this.applyCam();
 
     // light and atmosphere follow the camera
@@ -903,19 +1042,11 @@ export class Map3D {
     for (const s of this.sites.values()) s.model.anim?.(t);
     if (this.pulseRing?.parent) { const q = (t % 1.6) / 1.6; this.pulseRing.scale.setScalar(1 + q * 0.9); (this.pulseRing.userData.m as THREE.MeshBasicMaterial).opacity = 1 - q; }
 
-    const show = c.dist < 45; this.truckBody.visible = this.truckCab.visible = show;
-    if (show) {
-      const o = new THREE.Object3D();
-      this.trucks.forEach((tr, i) => {
-        tr.t = (tr.t + tr.speed * dt * tr.dir + 1) % 1;
-        const [x, z, ang] = this.along(tr.road, tr.t), a = tr.dir === 1 ? ang : ang + Math.PI, lane = 0.055;
-        const px = x + Math.cos(a) * lane, pz = z - Math.sin(a) * lane;
-        o.rotation.set(0, a, 0); o.position.set(px, 0.045, pz); o.scale.set(0.03, 0.036, 0.13); o.updateMatrix(); this.truckBody.setMatrixAt(i, o.matrix);
-        o.position.set(px + Math.sin(a) * 0.085, 0.04, pz + Math.cos(a) * 0.085); o.scale.set(0.03, 0.03, 0.035); o.updateMatrix(); this.truckCab.setMatrixAt(i, o.matrix);
-      });
-      this.truckBody.instanceMatrix.needsUpdate = this.truckCab.instanceMatrix.needsUpdate = true;
-    }
-    this.moveLife(dt, t, show);
+    const m0 = performance.now();
+    this.syncSpots();
+    this.moveTraffic(dt, t, c.dist < 45);
+    this.moveLife(dt, t);
+    this.moveMs += (performance.now() - m0 - this.moveMs) * 0.05; // what the traffic, trains and planes cost a frame, smoothed
     this.renderer.info.reset();
     if (this.composer && lv !== 'low') {
       this.ao!.enabled = lv === 'high' && c.dist < 26;
